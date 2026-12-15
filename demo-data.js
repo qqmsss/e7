@@ -612,5 +612,12 @@ window.E7KB_DEMO_DATA = {
       createdAt: "2026-11-24T08:00:00.000Z",
       updatedAt: "2026-11-28T11:00:00.000Z"
     }
-  ]
+  ],
+  rankings: {
+    t0: ["hero_iseria", "hero_angelica"],
+    t05: ["hero_diene"],
+    t1: ["hero_vildred"],
+    t2: [],
+    t3: []
+  }
 };

@@ -8,7 +8,7 @@
   'use strict';
 
   const APP_NAME = '第七史诗 · 个人攻略知识库';
-  const APP_VERSION = '1.3.0';
+  const APP_VERSION = '1.5.0';
   const SCHEMA_VERSION = 1;
   const STORAGE_KEY = 'e7kb.state.v1';
   const THEME_KEY = 'e7kb.theme.v1';
@@ -17,6 +17,10 @@
   const IMAGE_STORE = 'images';
   const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
   const MAX_IMPORT_BYTES = 250 * 1024 * 1024;
+  const MAX_DOCX_XML_BYTES = 30 * 1024 * 1024;
+  const MAX_DOCX_IMAGE_TOTAL_BYTES = 400 * 1024 * 1024;
+  const DOCX_WORD_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const DOCX_REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
   const ALLOWED_IMAGE_MIME = new Set([
     'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif',
@@ -97,16 +101,25 @@
   };
   const ELEMENT_TONES = { '火焰': 'red', '寒气': 'blue', '自然': 'green', '光明': 'gold', '黑暗': 'purple' };
   const MODE_TONES = { RTA: 'purple', GVG: 'gold', PVE: 'green' };
+  const RANK_TIERS = [
+    { key: 't0', label: 'T0', name: '版本核心', desc: '强度与泛用性最高，优先投入资源。' },
+    { key: 't05', label: 'T0.5', name: '版本强势', desc: '强度突出，是多数阵容的优先选项。' },
+    { key: 't1', label: 'T1', name: '主流主力', desc: '表现稳定，适合作为常用选择。' },
+    { key: 't2', label: 'T2', name: '针对性选择', desc: '适合特定阵容、副本或对策场景。' },
+    { key: 't3', label: 'T3', name: '特定场景', desc: '强度有限，或在少数场景才有发挥。' }
+  ];
+  const RANK_TIER_MAP = Object.fromEntries(RANK_TIERS.map((tier) => [tier.key, tier]));
 
   const NAV_ITEMS = [
     { key: 'overview', label: '总览', href: '#/overview', icon: 'compass' },
     { key: 'heroes', label: '英雄库', href: '#/heroes', icon: 'helmet', count: 'heroes' },
+    { key: 'rankings', label: '角色排行', href: '#/rankings', icon: 'trending-up', count: 'rankings' },
     { key: 'sets', label: '套装图鉴', href: '#/sets', icon: 'layers', count: 'sets' },
     { key: 'teams', label: '配队方案', href: '#/teams', icon: 'swords', count: 'teams' },
     { key: 'counters', label: '对策笔记', href: '#/counters', icon: 'shield', count: 'counters' },
     { key: 'data', label: '数据中心', href: '#/data', icon: 'database' }
   ];
-  const BOTTOM_ITEMS = ['overview', 'heroes', 'sets', 'teams', 'counters'];
+  const BOTTOM_ITEMS = ['overview', 'heroes', 'rankings', 'sets', 'teams', 'counters'];
   const STATUS_TYPES = [
     { key: 'heroes', label: '英雄' },
     { key: 'sets', label: '套装' },
@@ -114,7 +127,7 @@
     { key: 'counters', label: '对策' }
   ];
   const PAGE_TITLES = {
-    overview: '总览', heroes: '英雄库', sets: '套装图鉴', teams: '配队方案',
+    overview: '总览', heroes: '英雄库', rankings: '角色排行', sets: '套装图鉴', teams: '配队方案',
     counters: '对策笔记', data: '数据中心'
   };
 
@@ -382,14 +395,14 @@
      In-memory state
      ------------------------------------------------------------------------ */
 
-  let state = { heroes: [], sets: [], teams: [], counters: [] };
+  let state = { heroes: [], sets: [], teams: [], counters: [], rankings: emptyRankings() };
   let imageCache = new Map();
   let dbPromise = null;
   let mediaAvailable = true;
   let dbOpenFailed = false;
 
   const filters = {
-    heroes: { q: '', tag: '', status: '' },
+    heroes: { q: '', element: '', tag: '', status: '' },
     sets: { q: '', pieces: '', statType: '', tag: '', status: '' },
     teams: { q: '', mode: '', tag: '', status: '' },
     counters: { q: '', tag: '', status: '' }
@@ -403,6 +416,7 @@
   let teamEditor = { mode: 'none', id: null, draft: null };
   let heroTierEditor = null;
   let importPayload = null;
+  let docxImportPayload = null;
   let lastSavedAt = '';
 
   const sidebarEl = document.getElementById('sidebar');
@@ -621,19 +635,55 @@
     };
   }
 
+  function emptyRankings() {
+    return RANK_TIERS.reduce((result, tier) => {
+      result[tier.key] = [];
+      return result;
+    }, {});
+  }
+
+  function normalizeRankings(raw) {
+    const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const result = emptyRankings();
+    const seen = new Set();
+    for (const tier of RANK_TIERS) {
+      result[tier.key] = cleanStringArray(source[tier.key]).filter((id) => {
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+    }
+    return result;
+  }
+
+  function rankingHeroIds(rankings = state.rankings) {
+    const seen = new Set();
+    for (const tier of RANK_TIERS) {
+      for (const id of rankings && Array.isArray(rankings[tier.key]) ? rankings[tier.key] : []) {
+        if (id) seen.add(id);
+      }
+    }
+    return [...seen];
+  }
+
   function normalizeState(raw) {
     const data = raw && typeof raw === 'object' && raw.data && typeof raw.data === 'object' ? raw.data : (raw || {});
     const list = (key) => (Array.isArray(data[key]) ? data[key] : []);
+    const heroes = list('heroes').map(normalizeHero);
+    const heroIds = new Set(heroes.map((hero) => hero.id));
+    const rankings = normalizeRankings(data.rankings);
+    for (const tier of RANK_TIERS) rankings[tier.key] = rankings[tier.key].filter((id) => heroIds.has(id));
     return {
-      heroes: list('heroes').map(normalizeHero),
+      heroes,
       sets: list('sets').map(normalizeSet),
       teams: list('teams').map(normalizeTeam),
-      counters: list('counters').map(normalizeCounter)
+      counters: list('counters').map(normalizeCounter),
+      rankings
     };
   }
 
   function emptyState() {
-    return { heroes: [], sets: [], teams: [], counters: [] };
+    return { heroes: [], sets: [], teams: [], counters: [], rankings: emptyRankings() };
   }
 
   function demoState() {
@@ -715,7 +765,8 @@
         heroes: state.heroes,
         sets: state.sets,
         teams: state.teams,
-        counters: state.counters
+        counters: state.counters,
+        rankings: state.rankings
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
       lastSavedAt = payload.updatedAt;
@@ -933,6 +984,10 @@
     return uniq([...MECHANIC_TAGS, ...state.heroes.flatMap((hero) => hero.mechanicTags)]);
   }
 
+  function allHeroElements() {
+    return uniq([...ELEMENTS, ...state.heroes.map((hero) => clean(hero.element)).filter(Boolean)]);
+  }
+
   function allSetTags() {
     return uniq([...SET_TAGS, ...state.sets.flatMap((set) => set.tags)]);
   }
@@ -1086,6 +1141,7 @@
      ------------------------------------------------------------------------ */
 
   function navCount(key) {
+    if (key === 'rankings') return rankingHeroIds().length;
     return Array.isArray(state[key]) ? state[key].length : 0;
   }
 
@@ -1567,6 +1623,7 @@
 
   function heroMatches(hero, f) {
     if (f.q && !matchesQuery(heroSearchText(hero), f.q)) return false;
+    if (f.element && hero.element !== f.element) return false;
     if (f.tag && !hero.mechanicTags.includes(f.tag)) return false;
     if (f.status && hero.status !== f.status) return false;
     return true;
@@ -1596,9 +1653,10 @@
   function renderHeroResultsHtml() {
     const f = filters.heroes;
     const list = sortedByUpdated(state.heroes.filter((hero) => heroMatches(hero, f)));
-    const hasFilter = Boolean(clean(f.q) || f.tag || f.status);
+    const hasFilter = Boolean(clean(f.q) || f.element || f.tag || f.status);
     const activeBits = [];
     if (clean(f.q)) activeBits.push(`关键词「${esc(clean(f.q))}」`);
+    if (f.element) activeBits.push(`属性「${esc(f.element)}」`);
     if (f.tag) activeBits.push(`标签「${esc(f.tag)}」`);
     if (f.status) activeBits.push(`状态「${esc(statusLabel(f.status))}」`);
     const summary = `<div class="filter-summary">
@@ -1641,6 +1699,10 @@
         <div class="filter-field is-search">
           <label for="hero-q">搜索昵称 / 标签 / 配装 / 备注</label>
           <div class="input-affix">${icon('search', 16)}<input class="input" id="hero-q" type="search" data-filter="heroes.q" value="${esc(f.q)}" placeholder="例如：木飞剑、破甲、高配、速度套…" autocomplete="off"></div>
+        </div>
+        <div class="filter-field">
+          <label for="hero-element">属性</label>
+          <select class="select" id="hero-element" data-filter="heroes.element">${optionTags(allHeroElements(), f.element, '全部属性')}</select>
         </div>
         <div class="filter-field">
           <label for="hero-tag">机制标签</label>
@@ -2033,6 +2095,171 @@
     </div>`;
   }
 
+  function rankingTierForHero(heroId) {
+    return RANK_TIERS.find((tier) => (state.rankings[tier.key] || []).includes(heroId)) || null;
+  }
+
+  function renderRankHeroCard(hero) {
+    const formal = heroFormalName(hero);
+    const metaParts = [formal, hero.element, hero.className].filter(Boolean);
+    return `<a class="rank-hero" href="${heroHref(hero.id)}">
+      ${heroThumb(hero, 'sm')}
+      <span class="rank-hero-copy">
+        <strong>${esc(heroTitle(hero))}</strong>
+        <small>${esc(metaParts.join(' · ') || '基础信息未填写')}</small>
+      </span>
+    </a>`;
+  }
+
+  function renderRankingsPage() {
+    const rankedIds = new Set(rankingHeroIds());
+    const rankedCount = rankedIds.size;
+    const unrankedCount = state.heroes.length - rankedCount;
+    const pageHead = `<div class="page-head">
+      <div class="page-head-copy">
+        <div class="eyebrow">ROLE RANKING</div>
+        <h1 class="page-title">角色排行</h1>
+        <p class="page-subtitle">用 T0 / T0.5 / T1 / T2 / T3 五档记录你当前环境里的角色优先级。每位英雄只归入一档；点击「编辑本档」可以添加、移除或调整档位。</p>
+      </div>
+    </div>`;
+    if (!state.heroes.length) {
+      return `<div class="page">
+        ${pageHead}
+        <div class="empty-state">
+          <div class="empty-icon">${icon('trending-up', 24)}</div>
+          <h2 class="empty-title">还没有可排行的英雄</h2>
+          <p class="empty-desc">先到英雄库创建英雄，再回来安排 T0 到 T3 的档位。</p>
+          <a class="btn btn-primary" href="#/heroes/new">${icon('plus', 16)}新建英雄</a>
+        </div>
+      </div>`;
+    }
+    const tiersHtml = RANK_TIERS.map((tier) => {
+      const heroes = (state.rankings[tier.key] || []).map(findHero).filter(Boolean);
+      return `<section class="card rank-tier" data-rank-tier="${tier.key}" aria-labelledby="rank-${tier.key}-title">
+        <div class="rank-tier-badge" aria-hidden="true">${esc(tier.label)}</div>
+        <div class="rank-tier-main">
+          <div class="rank-tier-head">
+            <div>
+              <h2 class="rank-tier-title" id="rank-${tier.key}-title"><span class="rank-tier-label">${esc(tier.label)}</span>${esc(tier.name)}</h2>
+              <p class="rank-tier-desc">${esc(tier.desc)}</p>
+            </div>
+            <button class="btn btn-secondary btn-sm" type="button" data-action="edit-rank-tier" data-tier="${tier.key}">${icon('edit', 14)}编辑本档</button>
+          </div>
+          ${heroes.length
+            ? `<div class="rank-hero-grid">${heroes.map(renderRankHeroCard).join('')}</div>`
+            : `<p class="rank-empty">${icon('info', 15)}<span>这一档还没有英雄，点击「编辑本档」添加。</span></p>`}
+        </div>
+      </section>`;
+    }).join('');
+    return `<div class="page">
+      ${pageHead}
+      <div class="rank-summary">
+        <div class="rank-summary-count"><strong>${rankedCount}</strong><span>已分档英雄</span></div>
+        <div class="rank-summary-count"><strong>${unrankedCount}</strong><span>未分档英雄</span></div>
+        <p class="rank-summary-hint">${icon('info', 14)}<span>每位英雄只出现在一个档位；修改后点击保存即可生效。</span></p>
+      </div>
+      <div class="rank-board">${tiersHtml}</div>
+      ${unrankedCount ? `<p class="rank-footnote">${icon('info', 14)}<span>还有 ${unrankedCount} 位英雄尚未分档，可以在对应档位点击「编辑本档」加入。</span></p>` : ''}
+    </div>`;
+  }
+
+  function updateRankPickCount() {
+    const countEl = modalRoot.querySelector('[data-rank-selected-count]');
+    if (!countEl) return;
+    countEl.textContent = String(modalRoot.querySelectorAll('[data-rank-pick]:checked').length);
+  }
+
+  function filterRankPickRows(input) {
+    const query = clean(input.value).toLowerCase();
+    let visible = 0;
+    modalRoot.querySelectorAll('[data-rank-pick-row]').forEach((row) => {
+      const match = !query || text(row.dataset.rankSearch).toLowerCase().includes(query);
+      row.hidden = !match;
+      if (match) visible += 1;
+    });
+    const noResult = modalRoot.querySelector('[data-rank-noresult]');
+    if (noResult) noResult.hidden = visible > 0;
+  }
+
+  function openRankTierEditModal(tierKey) {
+    const tier = RANK_TIER_MAP[tierKey];
+    if (!tier) {
+      showToast('排行档位不存在。', 'error');
+      return;
+    }
+    if (!state.heroes.length) {
+      showToast('英雄库为空，请先创建英雄。', 'info');
+      return;
+    }
+    const currentIds = new Set(state.rankings[tierKey] || []);
+    const heroRows = sortedByUpdated(state.heroes).map((hero) => {
+      const current = rankingTierForHero(hero.id);
+      const searchText = [heroTitle(hero), heroFormalName(hero), hero.element, hero.className, hero.mechanicTags.join(' ')].join(' ').toLowerCase();
+      return `<label class="rank-pick-row" data-rank-pick-row data-rank-search="${esc(searchText)}">
+        <input type="checkbox" name="rankPick" value="${esc(hero.id)}" data-rank-pick${currentIds.has(hero.id) ? ' checked' : ''}>
+        ${heroThumb(hero, 'sm')}
+        <span class="rank-pick-main">
+          <span class="rank-pick-name">${esc(heroTitle(hero))}</span>
+          <span class="rank-pick-meta">${esc([heroFormalName(hero), hero.element, hero.className].filter(Boolean).join(' · ') || '基础信息未填写')}</span>
+        </span>
+        ${current ? `<span class="rank-pick-badge" data-rank-tier="${current.key}">${esc(current.label)}${current.key === tierKey ? ' · 本档' : ''}</span>` : ''}
+      </label>`;
+    }).join('');
+    openModal(`<div class="modal-head">
+        <div class="modal-head-copy">
+          <h2 class="modal-title">编辑 ${esc(tier.label)} 排行</h2>
+          <p class="modal-subtitle">${esc(tier.name)}：${esc(tier.desc)}</p>
+        </div>
+        <button class="modal-close" type="button" data-action="modal-cancel" aria-label="关闭">${icon('x', 18)}</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-stack">
+          <div class="field">
+            <label class="field-label" for="rank-search">搜索英雄</label>
+            <div class="input-affix">${icon('search', 16)}<input class="input" id="rank-search" type="search" data-rank-search placeholder="搜索昵称 / 正式名 / 属性 / 职业 / 标签" autocomplete="off"></div>
+            <p class="field-hint">勾选要放入 ${esc(tier.label)} 档的英雄。勾选其他档位的英雄会把它移到本档；取消勾选会从本档移除。</p>
+          </div>
+          <div class="rank-pick-list" data-rank-pick-list>${heroRows}</div>
+          <p class="field-hint rank-pick-noresult" data-rank-noresult hidden>没有匹配的英雄。</p>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="rank-pick-count">已选择 <strong data-rank-selected-count>${currentIds.size}</strong> 位</span>
+        <button class="btn btn-ghost" type="button" data-action="modal-cancel">取消</button>
+        <button class="btn btn-primary" type="button" data-action="save-rank-tier" data-tier="${esc(tier.key)}">${icon('save', 16)}保存本档</button>
+      </div>`, {
+      className: 'modal-lg',
+      initialFocus: '[data-rank-search]'
+    });
+  }
+
+  function saveRankTierFromModal(tierKey) {
+    const tier = RANK_TIER_MAP[tierKey];
+    if (!tier) return;
+    const selected = new Set(Array.from(modalRoot.querySelectorAll('[data-rank-pick]:checked')).map((input) => input.value));
+    const previousRankings = state.rankings;
+    const nextRankings = normalizeRankings(state.rankings);
+    const currentTargetOrder = (nextRankings[tierKey] || []).filter((id) => selected.has(id));
+    const heroOrder = sortedByUpdated(state.heroes).map((hero) => hero.id);
+    const targetIds = [...currentTargetOrder];
+    for (const id of heroOrder) {
+      if (selected.has(id) && !targetIds.includes(id)) targetIds.push(id);
+    }
+    for (const item of RANK_TIERS) {
+      if (item.key === tierKey) nextRankings[item.key] = targetIds;
+      else nextRankings[item.key] = nextRankings[item.key].filter((id) => !selected.has(id));
+    }
+    state.rankings = nextRankings;
+    if (!persistState()) {
+      state.rankings = previousRankings;
+      return;
+    }
+    const count = nextRankings[tierKey].length;
+    closeModal();
+    refreshPage({ preserveScroll: true, chrome: true });
+    showToast(`已保存 ${tier.label} 排行：${count} 位英雄。`, 'success', 3200);
+  }
+
   function openHeroEditModal(heroId) {
     const hero = findHero(heroId);
     if (!hero) {
@@ -2053,7 +2280,7 @@
         </div>
         <div class="modal-foot">
           <button class="btn btn-ghost" type="button" data-action="modal-cancel">取消</button>
-          <button class="btn btn-primary" type="submit">${icon('save', 16)}保存修改</button>
+          <button class="btn btn-primary" type="submit" data-save-button>${icon('save', 16)}确定保存</button>
         </div>
       </form>`, { className: 'modal-lg', staticBackdrop: true });
   }
@@ -2705,8 +2932,10 @@
     if (!hero) return;
     const teams = teamsUsingHero(heroId);
     const imageIds = collectHeroImageIdsForDeletion(hero);
+    const wasRanked = rankingHeroIds().includes(heroId);
     const messageParts = [`英雄「${heroTitle(hero)}」将从英雄库中删除。`];
     if (imageIds.length) messageParts.push(`同时删除 ${imageIds.length} 张仅属于该英雄的图片文件。`);
+    if (wasRanked) messageParts.push('该英雄在角色排行中的档位也会被移除。');
     if (teams.length) messageParts.push(`${teams.length} 支配队中该英雄的位置会被清空（定位与出手顺序保留），需要重新选择英雄。`);
     const confirmed = await confirmDialog({
       title: '删除英雄？',
@@ -2718,8 +2947,12 @@
 
     const previousHeroes = state.heroes;
     const previousTeams = state.teams;
+    const previousRankings = state.rankings;
     const now = isoNow();
     state.heroes = state.heroes.filter((item) => item.id !== heroId);
+    const nextRankings = normalizeRankings(state.rankings);
+    for (const tier of RANK_TIERS) nextRankings[tier.key] = nextRankings[tier.key].filter((id) => id !== heroId);
+    state.rankings = nextRankings;
     state.teams = state.teams.map((team) => {
       if (!team.slots.some((slot) => slot.heroId === heroId)) return team;
       const next = normalizeTeam({
@@ -2734,6 +2967,7 @@
     if (!persistState()) {
       state.heroes = previousHeroes;
       state.teams = previousTeams;
+      state.rankings = previousRankings;
       return;
     }
 
@@ -2991,7 +3225,7 @@
         </div>
         <div class="modal-foot">
           <button class="btn btn-ghost" type="button" data-action="modal-cancel">取消</button>
-          <button class="btn btn-primary" type="submit">${icon('save', 16)}${editing ? '保存修改' : '新增套装'}</button>
+          <button class="btn btn-primary" type="submit" data-save-button>${icon('save', 16)}确定保存</button>
         </div>
       </form>`, { className: 'modal-lg', staticBackdrop: true });
   }
@@ -4721,7 +4955,8 @@
           heroes: state.heroes,
           sets: state.sets,
           teams: state.teams,
-          counters: state.counters
+          counters: state.counters,
+          rankings: state.rankings
         },
         images
       };
@@ -4752,8 +4987,19 @@
         return { error: `字段 ${key} 应该是数组，当前不是，无法导入。` };
       }
     }
-    if (!keys.some((key) => Array.isArray(data[key]) || key in data)) {
-      return { error: '没有找到 heroes / sets / teams / counters 数据，无法导入。' };
+    if (data.rankings !== undefined) {
+      if (!data.rankings || typeof data.rankings !== 'object' || Array.isArray(data.rankings)) {
+        return { error: '字段 rankings 应该是对象（包含 t0 / t05 / t1 / t2 / t3 数组）。' };
+      }
+      for (const tier of RANK_TIERS) {
+        const ids = data.rankings[tier.key];
+        if (ids !== undefined && !Array.isArray(ids)) {
+          return { error: `字段 rankings.${tier.key} 应该是数组，当前不是，无法导入。` };
+        }
+      }
+    }
+    if (!keys.some((key) => Array.isArray(data[key]) || key in data) && !('rankings' in data)) {
+      return { error: '没有找到 heroes / sets / teams / counters / rankings 数据，无法导入。' };
     }
     let rawImages = [];
     if (input.images !== undefined) {
@@ -4767,7 +5013,8 @@
         heroes: Array.isArray(data.heroes) ? data.heroes : [],
         sets: Array.isArray(data.sets) ? data.sets : [],
         teams: Array.isArray(data.teams) ? data.teams : [],
-        counters: Array.isArray(data.counters) ? data.counters : []
+        counters: Array.isArray(data.counters) ? data.counters : [],
+        rankings: data.rankings
       }
     });
     const imageIds = new Set(rawImages.map((image) => clean(image && image.id)).filter(Boolean));
@@ -4786,6 +5033,7 @@
         sets: nextState.sets.length,
         teams: nextState.teams.length,
         counters: nextState.counters.length,
+        rankings: rankingHeroIds(nextState.rankings).length,
         images: rawImages.length
       },
       missingRefIds,
@@ -4819,6 +5067,550 @@
     });
   }
 
+  /* ------------------------------------------------------------------------
+     Word (.docx) hero template import
+     ------------------------------------------------------------------------ */
+
+  const DOCX_FIELD_LABELS = new Map([
+    ['昵称/外号', 'nickname'],
+    ['昵称', 'nickname'],
+    ['外号', 'nickname'],
+    ['正式名', 'name'],
+    ['正式名称', 'name'],
+    ['属性', 'element'],
+    ['元素', 'element'],
+    ['职业', 'className'],
+    ['获取方式', 'acquisition'],
+    ['机制标签', 'tags'],
+    ['自定义标签', 'tags'],
+    ['标签', 'tags'],
+    ['状态', 'status'],
+    ['适用版本', 'patchVersion'],
+    ['版本', 'patchVersion'],
+    ['最后验证日期', 'lastVerified'],
+    ['验证日期', 'lastVerified'],
+    ['备注', 'notes'],
+    ['使用笔记', 'notes'],
+    ['使用笔记/机制说明', 'notes']
+  ]);
+  const DOCX_IGNORED_LABELS = new Set(['字段', '项目', '内容', '值']);
+  const DOCX_SKIP_XML_NAMES = new Set([
+    'pPr', 'rPr', 'tblPr', 'trPr', 'tcPr', 'sectPr', 'del', 'moveFrom',
+    'instrText', 'delText', 'bookmarkStart', 'bookmarkEnd', 'commentRangeStart',
+    'commentRangeEnd', 'proofErr', 'sdtPr'
+  ]);
+
+  function docxNormalizeLabel(label) {
+    let result = clean(label).replace(/\u00a0/g, ' ');
+    result = result.replace(/[:：]+\s*$/g, '').trim();
+    result = result.replace(/[（(]\s*(?:必填|选填|可选)\s*[)）]\s*$/g, '').trim();
+    result = result.replace(/[\s:：]+$/g, '').replace(/\s+/g, '').toLowerCase();
+    return result;
+  }
+
+  function docxLabelInfo(label) {
+    const normalized = docxNormalizeLabel(label);
+    return {
+      normalized,
+      key: DOCX_FIELD_LABELS.get(normalized) || '',
+      ignored: !normalized || DOCX_IGNORED_LABELS.has(normalized)
+    };
+  }
+
+  function docxFirstElementByLocalName(root, localName) {
+    if (!root) return null;
+    const elements = root.getElementsByTagName('*');
+    for (let index = 0; index < elements.length; index += 1) {
+      if (elements[index].localName === localName) return elements[index];
+    }
+    return null;
+  }
+
+  function docxDirectChildren(parent, localName) {
+    if (!parent) return [];
+    const result = [];
+    for (const node of Array.from(parent.childNodes)) {
+      if (node.nodeType === 1 && node.localName === localName) result.push(node);
+    }
+    return result;
+  }
+
+  function docxFindZipEnd(bytes, view) {
+    const minimum = Math.max(0, bytes.length - 65557);
+    for (let offset = bytes.length - 22; offset >= minimum; offset -= 1) {
+      if (view.getUint32(offset, true) === 0x06054b50) return offset;
+    }
+    return -1;
+  }
+
+  function docxReadZip(buffer) {
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length < 22) throw new Error('文件不是有效的 .docx 文档。');
+    const view = new DataView(buffer);
+    const endOffset = docxFindZipEnd(bytes, view);
+    if (endOffset < 0) throw new Error('文件不是有效的 .docx 文档（未找到 ZIP 目录）。');
+    const disk = view.getUint16(endOffset + 4, true);
+    const directoryDisk = view.getUint16(endOffset + 6, true);
+    const entryCount = view.getUint16(endOffset + 10, true);
+    const directorySize = view.getUint32(endOffset + 12, true);
+    const directoryOffset = view.getUint32(endOffset + 16, true);
+    if (disk !== 0 || directoryDisk !== 0) throw new Error('不支持分卷压缩的 Word 文档。');
+    if (entryCount === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff) {
+      throw new Error('暂不支持 ZIP64 格式的 Word 文档。');
+    }
+    if (directoryOffset + directorySize > bytes.length) throw new Error('Word 文档目录不完整。');
+    const entries = new Map();
+    let offset = directoryOffset;
+    for (let index = 0; index < entryCount; index += 1) {
+      if (offset + 46 > bytes.length || view.getUint32(offset, true) !== 0x02014b50) {
+        throw new Error('Word 文档目录已损坏。');
+      }
+      const method = view.getUint16(offset + 10, true);
+      const compressedSize = view.getUint32(offset + 20, true);
+      const uncompressedSize = view.getUint32(offset + 24, true);
+      const nameLength = view.getUint16(offset + 28, true);
+      const extraLength = view.getUint16(offset + 30, true);
+      const commentLength = view.getUint16(offset + 32, true);
+      const localOffset = view.getUint32(offset + 42, true);
+      if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff) {
+        throw new Error('暂不支持 ZIP64 格式的 Word 文档。');
+      }
+      if (offset + 46 + nameLength > bytes.length) throw new Error('Word 文档目录已损坏。');
+      const nameBytes = bytes.subarray(offset + 46, offset + 46 + nameLength);
+      const name = new TextDecoder('utf-8').decode(nameBytes).replace(/\\/g, '/').replace(/^\/+/, '');
+      if (nameLength && !name.endsWith('/')) {
+        entries.set(name.toLowerCase(), { name, method, compressedSize, uncompressedSize, localOffset });
+      }
+      offset += 46 + nameLength + extraLength + commentLength;
+    }
+    return { bytes, view, entries };
+  }
+
+  async function docxExtractZipEntry(zip, entry) {
+    if (entry.localOffset + 30 > zip.bytes.length) throw new Error('Word 文档内部文件不完整。');
+    if (zip.view.getUint32(entry.localOffset, true) !== 0x04034b50) throw new Error('Word 文档内部文件头损坏。');
+    const flags = zip.view.getUint16(entry.localOffset + 6, true);
+    if (flags & 0x0001) throw new Error('不支持加密的 Word 文档。');
+    const nameLength = zip.view.getUint16(entry.localOffset + 26, true);
+    const extraLength = zip.view.getUint16(entry.localOffset + 28, true);
+    const dataStart = entry.localOffset + 30 + nameLength + extraLength;
+    const dataEnd = dataStart + entry.compressedSize;
+    if (dataEnd > zip.bytes.length) throw new Error('Word 文档内部文件不完整。');
+    const compressed = zip.bytes.subarray(dataStart, dataEnd);
+    if (entry.method === 0) {
+      const copy = compressed.slice();
+      return copy.buffer;
+    }
+    if (entry.method !== 8) throw new Error('Word 文档使用了不支持的压缩方式。');
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('当前浏览器不支持解压 Word 文档所需的 DecompressionStream，请升级浏览器。');
+    }
+    let stream;
+    try {
+      stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    } catch (error) {
+      throw new Error('当前浏览器不支持解压 Word 文档所需的 deflate-raw 格式，请升级浏览器。');
+    }
+    return new Response(stream).arrayBuffer();
+  }
+
+  function docxParseXml(buffer, description) {
+    const xml = new TextDecoder('utf-8').decode(new Uint8Array(buffer));
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) throw new Error(`${description}不是有效的 XML。`);
+    return doc;
+  }
+
+  function docxZipPath(path) {
+    const parts = [];
+    for (const rawPart of text(path).replace(/\\/g, '/').split('/')) {
+      const part = clean(rawPart);
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        parts.pop();
+        continue;
+      }
+      parts.push(part);
+    }
+    return parts.join('/');
+  }
+
+  function docxResolveTarget(target) {
+    let value = clean(target).replace(/\\/g, '/');
+    try { value = decodeURIComponent(value); } catch (error) { /* keep the raw path */ }
+    if (value.startsWith('/')) return docxZipPath(value.slice(1));
+    return docxZipPath(`word/${value}`);
+  }
+
+  function docxDetectImageMime(bytes) {
+    const len = bytes.length;
+    if (len >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47 &&
+      bytes[4] === 0x0D && bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A) return 'image/png';
+    if (len >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) return 'image/jpeg';
+    if (len >= 6) {
+      const head = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]);
+      if (head === 'GIF87a' || head === 'GIF89a') return 'image/gif';
+    }
+    if (len >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+    if (len >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4D) return 'image/bmp';
+    if (len >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0) return 'image/x-icon';
+    if (len >= 12) {
+      const boxType = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+      const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+      if (boxType === 'ftyp' && (brand === 'avif' || brand === 'avis')) return 'image/avif';
+    }
+    if (len && (bytes[0] === 0x3C || bytes[0] === 0xEF)) {
+      try {
+        const head = new TextDecoder('utf-8').decode(bytes.subarray(0, Math.min(len, 8192))).trimStart();
+        if (/^(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i.test(head)) return 'image/svg+xml';
+      } catch (error) { /* not SVG text */ }
+    }
+    return '';
+  }
+
+  function docxCollectParagraph(paragraph) {
+    const result = { text: '', images: [] };
+    function walk(node) {
+      if (!node || node.nodeType !== 1) return;
+      const local = node.localName;
+      if (local === 'AlternateContent') {
+        const children = Array.from(node.childNodes).filter((child) => child.nodeType === 1);
+        const selected = children.find((child) => child.localName === 'Choice') ||
+          children.find((child) => child.localName === 'Fallback');
+        if (selected) walk(selected);
+        return;
+      }
+      if (DOCX_SKIP_XML_NAMES.has(local)) return;
+      if (local === 'blip' || local === 'imagedata') {
+        const attribute = local === 'blip' ? 'embed' : 'id';
+        const relId = clean(node.getAttributeNS(DOCX_REL_NS, attribute) || node.getAttribute(`r:${attribute}`) || '');
+        if (relId) result.images.push(relId);
+        return;
+      }
+      if (node.namespaceURI === DOCX_WORD_NS) {
+        if (local === 't') {
+          result.text += node.textContent || '';
+          return;
+        }
+        if (local === 'tab') {
+          result.text += '\t';
+          return;
+        }
+        if (local === 'br' || local === 'cr') {
+          result.text += '\n';
+          return;
+        }
+        if (local === 'noBreakHyphen') {
+          result.text += '-';
+          return;
+        }
+        if (local === 'softHyphen') return;
+      }
+      for (const child of Array.from(node.childNodes)) walk(child);
+    }
+    walk(paragraph);
+    return result;
+  }
+
+  function docxCellText(cell) {
+    return docxDirectChildren(cell, 'p')
+      .map((paragraph) => docxCollectParagraph(paragraph).text.replace(/\u00a0/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  function docxParseStatus(value) {
+    const raw = clean(value).toLowerCase();
+    if (!raw) return '';
+    if (Object.prototype.hasOwnProperty.call(STATUS, raw)) return raw;
+    if (['当前有效', '有效', '现行', 'current'].includes(raw)) return 'current';
+    if (['待验证', '待确认', 'pending'].includes(raw)) return 'pending';
+    if (['已过时', '过时', '过期', 'outdated'].includes(raw)) return 'outdated';
+    return '';
+  }
+
+  function docxNormalizeDate(value) {
+    let raw = clean(value).replace(/\u00a0/g, ' ');
+    if (!raw) return '';
+    raw = raw.replace(/[年./]/g, '-').replace(/月/g, '-').replace(/日/g, '').replace(/\s+/g, '');
+    const match = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw);
+    if (match) raw = `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
+    return normalizeDate(raw);
+  }
+
+  async function parseDocxHeroTemplate(file) {
+    if (!file || typeof file.arrayBuffer !== 'function') throw new Error('无法读取所选文件。');
+    const buffer = await file.arrayBuffer();
+    const zip = docxReadZip(buffer);
+    const documentEntry = zip.entries.get('word/document.xml');
+    if (!documentEntry) throw new Error('不是有效的 Word .docx 文档：缺少 word/document.xml。');
+    if (documentEntry.uncompressedSize > MAX_DOCX_XML_BYTES) throw new Error('Word 文档正文过大，无法导入。');
+    const documentDoc = docxParseXml(await docxExtractZipEntry(zip, documentEntry), 'Word 文档正文');
+    const body = docxFirstElementByLocalName(documentDoc, 'body');
+    if (!body) throw new Error('Word 文档缺少正文内容。');
+
+    const relationships = new Map();
+    const relationshipsEntry = zip.entries.get('word/_rels/document.xml.rels');
+    if (relationshipsEntry) {
+      if (relationshipsEntry.uncompressedSize > MAX_DOCX_XML_BYTES) throw new Error('Word 文档图片关系文件过大。');
+      const relationshipsDoc = docxParseXml(await docxExtractZipEntry(zip, relationshipsEntry), 'Word 文档图片关系文件');
+      const nodes = relationshipsDoc.getElementsByTagName('*');
+      for (let index = 0; index < nodes.length; index += 1) {
+        const node = nodes[index];
+        if (node.localName !== 'Relationship') continue;
+        const id = clean(node.getAttribute('Id'));
+        if (!id) continue;
+        relationships.set(id, {
+          target: clean(node.getAttribute('Target')),
+          mode: lower(node.getAttribute('TargetMode'))
+        });
+      }
+    }
+
+    const warnings = [];
+    const warningSet = new Set();
+    const addWarning = (message) => {
+      const note = clean(message);
+      if (!note || warningSet.has(note)) return;
+      warningSet.add(note);
+      warnings.push(note);
+    };
+    const cards = [];
+    let currentCard = null;
+    let loadedImageBytes = 0;
+
+    function startCard() {
+      currentCard = {
+        nickname: '',
+        name: '',
+        element: '',
+        className: '',
+        acquisition: '',
+        patchVersion: '',
+        lastVerified: '',
+        hasStatus: false,
+        status: 'current',
+        mechanicTags: [],
+        notes: '',
+        images: []
+      };
+      cards.push(currentCard);
+      return currentCard;
+    }
+
+    async function loadImage(relId) {
+      const rel = relationships.get(relId);
+      if (!rel) {
+        addWarning('文档中有图片关系缺失，已跳过对应图片。');
+        return null;
+      }
+      if (rel.mode === 'external') {
+        addWarning('文档包含链接到外部文件的图片；外部链接图片无法导入，请插入本地图片文件。');
+        return null;
+      }
+      const path = docxResolveTarget(rel.target);
+      const entry = zip.entries.get(lower(path));
+      if (!entry) {
+        addWarning(`文档中缺少图片文件：${clean(rel.target) || path || '未知路径'}`);
+        return null;
+      }
+      if (entry.uncompressedSize > MAX_IMAGE_BYTES) {
+        addWarning(`图片 ${entry.name} 超过 ${formatBytes(MAX_IMAGE_BYTES)}，已跳过。`);
+        return null;
+      }
+      if (loadedImageBytes + (entry.uncompressedSize || 0) > MAX_DOCX_IMAGE_TOTAL_BYTES) {
+        addWarning('文档内图片总大小超过导入上限，剩余图片已跳过。');
+        return null;
+      }
+      let imageBuffer;
+      try {
+        imageBuffer = await docxExtractZipEntry(zip, entry);
+      } catch (error) {
+        addWarning(`图片 ${entry.name} 读取失败，已跳过。`);
+        return null;
+      }
+      if (imageBuffer.byteLength > MAX_IMAGE_BYTES) {
+        addWarning(`图片 ${entry.name} 超过 ${formatBytes(MAX_IMAGE_BYTES)}，已跳过。`);
+        return null;
+      }
+      if (loadedImageBytes + imageBuffer.byteLength > MAX_DOCX_IMAGE_TOTAL_BYTES) {
+        addWarning('文档内图片总大小超过导入上限，剩余图片已跳过。');
+        return null;
+      }
+      const bytes = new Uint8Array(imageBuffer);
+      const mime = docxDetectImageMime(bytes);
+      if (!mime || !ALLOWED_IMAGE_MIME.has(mime)) {
+        addWarning(`图片 ${entry.name} 的格式不受支持，已跳过。`);
+        return null;
+      }
+      loadedImageBytes += bytes.byteLength;
+      return {
+        blob: new Blob([bytes], { type: mime }),
+        mime,
+        name: entry.name.split('/').pop() || `image.${extensionForMime(mime)}`,
+        size: bytes.byteLength,
+        caption: ''
+      };
+    }
+
+    async function processParagraph(paragraph) {
+      const collected = docxCollectParagraph(paragraph);
+      const paragraphText = collected.text.replace(/\u00a0/g, ' ').trim();
+      if (/^英雄资料(?:\s*#?\s*\d+)?\s*[:：]?$/.test(paragraphText)) startCard();
+      const images = [];
+      for (const relId of collected.images) {
+        const image = await loadImage(relId);
+        if (image) images.push(image);
+      }
+      if (images.length) {
+        if (!currentCard) addWarning('文档开头有图片没有对应的英雄资料，已跳过。');
+        else currentCard.images.push(...images);
+      }
+      if (!currentCard) return;
+      const captionMatch = /^(?:图片说明|说明)\s*[:：]\s*([\s\S]+)$/.exec(paragraphText);
+      if (captionMatch) {
+        const target = images.length ? images[images.length - 1] : currentCard.images[currentCard.images.length - 1];
+        if (target) {
+          const caption = clean(captionMatch[1]);
+          if (caption) target.caption = target.caption ? `${target.caption}\n${caption}` : caption;
+        }
+      }
+    }
+
+    function processTable(table) {
+      const entries = [];
+      for (const row of docxDirectChildren(table, 'tr')) {
+        const cells = docxDirectChildren(row, 'tc').map((cell) => docxCellText(cell));
+        if (cells.length < 2) continue;
+        const label = clean(cells[0]);
+        const value = cells.slice(1).join('\n').trim();
+        if (!label) continue;
+        const info = docxLabelInfo(label);
+        if (info.ignored) continue;
+        if (!info.key) {
+          addWarning(`未识别的字段「${label}」已忽略。`);
+          continue;
+        }
+        entries.push({ key: info.key, value, single: value.replace(/\s+/g, ' ').trim() });
+      }
+      if (!entries.length) return;
+      if (!currentCard) startCard();
+      const card = currentCard;
+      for (const entry of entries) {
+        if (!entry.value) continue;
+        switch (entry.key) {
+          case 'nickname': card.nickname = entry.single; break;
+          case 'name': card.name = entry.single; break;
+          case 'element': card.element = entry.single; break;
+          case 'className': card.className = entry.single; break;
+          case 'acquisition': card.acquisition = entry.single; break;
+          case 'patchVersion': card.patchVersion = entry.single; break;
+          case 'tags':
+            card.mechanicTags = uniq([...card.mechanicTags, ...splitList(entry.value)]);
+            break;
+          case 'notes':
+            card.notes = card.notes ? `${card.notes}\n${entry.value}` : entry.value;
+            break;
+          case 'lastVerified': {
+            const date = docxNormalizeDate(entry.single);
+            if (date) card.lastVerified = date;
+            else addWarning(`最后验证日期「${entry.single}」格式无法识别，已忽略（建议使用 YYYY-MM-DD）。`);
+            break;
+          }
+          case 'status': {
+            const status = docxParseStatus(entry.single);
+            if (status) {
+              card.status = status;
+              card.hasStatus = true;
+            } else {
+              addWarning(`状态「${entry.single}」无法识别，已忽略。`);
+            }
+            break;
+          }
+          default: break;
+        }
+      }
+    }
+
+    async function walkBlocks(parent) {
+      for (const node of Array.from(parent.childNodes)) {
+        if (node.nodeType !== 1) continue;
+        const local = node.localName;
+        if (local === 'p') await processParagraph(node);
+        else if (local === 'tbl') processTable(node);
+        else if (local === 'sdt') {
+          const content = docxDirectChildren(node, 'sdtContent')[0];
+          if (content) await walkBlocks(content);
+        } else if (local === 'customXml') {
+          await walkBlocks(node);
+        }
+      }
+    }
+    await walkBlocks(body);
+
+    const heroes = [];
+    cards.forEach((card, index) => {
+      const rawNickname = clean(card.nickname);
+      const rawName = clean(card.name);
+      const nickname = rawNickname || rawName;
+      if (!nickname) {
+        const hasContent = Boolean(rawNickname || rawName || clean(card.element) || clean(card.className) ||
+          clean(card.acquisition) || clean(card.patchVersion) || clean(card.notes) ||
+          card.mechanicTags.length || card.images.length);
+        if (hasContent) addWarning(`第 ${index + 1} 个英雄资料缺少昵称或正式名，已跳过。`);
+        return;
+      }
+      heroes.push({
+        nickname,
+        hasNickname: Boolean(rawNickname),
+        name: rawName,
+        element: clean(card.element),
+        className: clean(card.className),
+        acquisition: clean(card.acquisition),
+        mechanicTags: uniq(card.mechanicTags),
+        notes: text(card.notes).trim(),
+        images: card.images,
+        status: card.hasStatus ? card.status : 'current',
+        hasStatus: card.hasStatus,
+        patchVersion: clean(card.patchVersion),
+        lastVerified: card.lastVerified
+      });
+    });
+    if (!heroes.length) {
+      throw new Error('文档中没有识别到英雄资料。请使用模板，并确保字段表中至少填写了「昵称 / 外号」或「正式名」。');
+    }
+    const imageCount = heroes.reduce((sum, hero) => sum + hero.images.length, 0);
+    return { fileName: file.name || '未命名文档.docx', heroes, warnings, imageCount };
+  }
+
+  function handleDocxTemplateFilePick() {
+    pickFiles({
+      multiple: false,
+      accept: '.docx,.doc,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword'
+    }, async (files) => {
+      const file = files[0];
+      if (!file) return;
+      if (/\.doc$/i.test(file.name || '')) {
+        showToast('暂不支持旧版 .doc 文件，请在 Word / WPS 中另存为 .docx 后再导入。', 'error', 6200);
+        return;
+      }
+      if (file.size > MAX_IMPORT_BYTES) {
+        showToast(`文件过大（${formatBytes(file.size)}），导入文件上限为 ${formatBytes(MAX_IMPORT_BYTES)}。`, 'error', 5200);
+        return;
+      }
+      let payload;
+      try {
+        payload = await parseDocxHeroTemplate(file);
+      } catch (error) {
+        console.error(error);
+        showToast(`导入失败：${error.message || 'Word 文档解析失败。'}`, 'error', 6400);
+        return;
+      }
+      openDocxImportPreview(payload);
+    });
+  }
+
   function openImportPreview(payload) {
     importPayload = payload;
     const { counts, missingRefIds, imagesWithoutData } = payload;
@@ -4846,6 +5638,7 @@
             <div class="import-count"><strong>${counts.sets}</strong><span>套装</span></div>
             <div class="import-count"><strong>${counts.teams}</strong><span>配队</span></div>
             <div class="import-count"><strong>${counts.counters}</strong><span>对策</span></div>
+            <div class="import-count"><strong>${counts.rankings}</strong><span>排行</span></div>
             <div class="import-count"><strong>${counts.images}</strong><span>图片</span></div>
           </div>
           ${warnings.length ? `<div class="import-warning">${warnings.map((warning) => `<div>${icon('alert-triangle', 14)} ${esc(warning)}</div>`).join('')}</div>` : ''}
@@ -4858,7 +5651,7 @@
               </label>
               <label class="radio-card">
                 <input type="radio" name="importMode" value="merge">
-                <span><strong>合并导入</strong><small>保留当前有、备份中没有的记录；相同 id 的记录与图片以备份为准。适合把另一台设备上的新增内容合进来。</small></span>
+                <span><strong>合并导入</strong><small>保留当前有、备份中没有的记录；相同 id 的记录与图片以备份为准；排行中同一英雄的档位以备份为准。适合把另一台设备上的新增内容合进来。</small></span>
               </label>
             </div>
           </div>
@@ -4924,11 +5717,22 @@
   }
 
   function mergeStates(existing, incoming) {
+    const heroes = mergeById(existing.heroes, incoming.heroes);
+    const heroIds = new Set(heroes.map((hero) => hero.id));
+    const rankings = normalizeRankings(existing.rankings);
+    const incomingRankings = normalizeRankings(incoming.rankings);
+    const incomingRankedIds = new Set(rankingHeroIds(incomingRankings));
+    for (const tier of RANK_TIERS) {
+      rankings[tier.key] = rankings[tier.key].filter((id) => !incomingRankedIds.has(id));
+      rankings[tier.key] = rankings[tier.key].concat(incomingRankings[tier.key]);
+      rankings[tier.key] = rankings[tier.key].filter((id) => heroIds.has(id));
+    }
     return {
-      heroes: mergeById(existing.heroes, incoming.heroes),
+      heroes,
       sets: mergeById(existing.sets, incoming.sets),
       teams: mergeById(existing.teams, incoming.teams),
-      counters: mergeById(existing.counters, incoming.counters)
+      counters: mergeById(existing.counters, incoming.counters),
+      rankings
     };
   }
 
@@ -4999,12 +5803,224 @@
     }
   }
 
+  function openDocxImportPreview(payload) {
+    docxImportPayload = payload;
+    const { heroes, warnings, fileName, imageCount } = payload;
+    const previewHtml = heroes.map((hero) => {
+      const chips = [];
+      if (hero.element) chips.push(elementChip(hero.element));
+      if (hero.className) chips.push(`<span class="chip chip-neutral">${esc(hero.className)}</span>`);
+      if (hero.hasStatus) chips.push(statusBadge(hero.status));
+      chips.push(tagChips(hero.mechanicTags, 6));
+      const meta = [];
+      if (hero.acquisition) meta.push(`获取方式：${esc(hero.acquisition)}`);
+      if (hero.patchVersion) meta.push(`适用版本：${esc(hero.patchVersion)}`);
+      if (hero.lastVerified) meta.push(`最后验证：${esc(hero.lastVerified)}`);
+      const captions = hero.images.map((image) => clean(image.caption)).filter(Boolean);
+      return `<div class="docx-preview-item">
+        <div class="docx-preview-item-head">
+          <div class="docx-preview-title"><strong>${esc(hero.nickname)}</strong>${hero.name && hero.name !== hero.nickname ? `<span>${esc(hero.name)}</span>` : ''}</div>
+          ${hero.images.length ? `<span class="chip chip-green">${hero.images.length} 张图片</span>` : '<span class="chip chip-muted">无图片</span>'}
+        </div>
+        <div class="docx-preview-tags">${chips.join('')}</div>
+        ${meta.length ? `<p class="docx-preview-meta">${meta.join(' · ')}</p>` : ''}
+        ${hero.notes ? `<p class="docx-preview-note">备注：${esc(hero.notes)}</p>` : ''}
+        ${captions.length ? `<p class="docx-preview-captions">图片说明：${esc(captions.join(' / '))}</p>` : ''}
+      </div>`;
+    }).join('');
+    openModal(`<div class="modal-head">
+        <div class="modal-head-copy">
+          <h2 class="modal-title">导入 Word 英雄资料</h2>
+          <p class="modal-subtitle">先确认识别结果，再选择新增或按昵称 / 正式名更新。</p>
+        </div>
+        <button class="modal-close" type="button" data-action="modal-cancel" aria-label="关闭">${icon('x', 18)}</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-stack">
+          <div class="import-preview-head">
+            ${icon('file-text', 20)}
+            <div>
+              <p class="import-preview-title">${esc(fileName)}</p>
+              <p class="import-preview-sub">识别到 ${heroes.length} 位英雄、${imageCount} 张图片${warnings.length ? `、${warnings.length} 条提示` : ''}。</p>
+            </div>
+          </div>
+          <div class="import-count-grid is-three">
+            <div class="import-count"><strong>${heroes.length}</strong><span>英雄</span></div>
+            <div class="import-count"><strong>${imageCount}</strong><span>图片</span></div>
+            <div class="import-count"><strong>${warnings.length}</strong><span>提示</span></div>
+          </div>
+          ${warnings.length ? `<div class="import-warning docx-preview-warnings">${warnings.map((warning) => `<div>${icon('alert-triangle', 14)} ${esc(warning)}</div>`).join('')}</div>` : ''}
+          <div class="docx-preview-list">${previewHtml}</div>
+          <div class="field">
+            <span class="field-label">导入方式</span>
+            <div class="import-radio-list">
+              <label class="radio-card">
+                <input type="radio" name="docxImportMode" value="add" checked>
+                <span><strong>新增全部英雄（推荐）</strong><small>每位识别到的英雄都会新建一条记录，不覆盖现有内容。文档不会包含配装方案与配队引用。</small></span>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="docxImportMode" value="update">
+                <span><strong>按昵称 / 正式名更新已有英雄</strong><small>匹配到已有英雄时，只更新文档里填写的字段，保留原有配装方案与图片顺序，并把文档里的图片追加到图片资料末尾；匹配不到时新建。</small></span>
+              </label>
+            </div>
+          </div>
+          <p class="field-hint">点击导入后先写入文本，再写入本机图片库；任何一步失败都会保留导入前的数据。属性、职业可填写自定义文字。</p>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" type="button" data-action="modal-cancel">取消</button>
+        <button class="btn btn-primary" type="button" data-action="confirm-docx-import">${icon('upload', 16)}开始导入</button>
+      </div>`, {
+      className: 'modal-lg',
+      onClose: () => { docxImportPayload = null; }
+    });
+  }
+
+  async function confirmDocxImportFromModal() {
+    const payload = docxImportPayload;
+    if (!payload) return;
+    const confirmButton = modalRoot.querySelector('[data-action="confirm-docx-import"]');
+    const setBusy = (busy) => {
+      if (!confirmButton) return;
+      confirmButton.disabled = busy;
+      if (busy) confirmButton.textContent = '正在导入…';
+      else confirmButton.innerHTML = `${icon('upload', 16)}开始导入`;
+    };
+    setBusy(true);
+    const modeInput = modalRoot.querySelector('input[name="docxImportMode"]:checked');
+    const mode = modeInput && modeInput.value === 'update' ? 'update' : 'add';
+    try {
+      const now = isoNow();
+      const nextState = deepClone(state);
+      const existingByKey = new Map();
+      if (mode === 'update') {
+        nextState.heroes.forEach((hero) => {
+          for (const key of [lower(hero.nickname), lower(hero.name)]) {
+            if (key && !existingByKey.has(key)) existingByKey.set(key, hero);
+          }
+        });
+      }
+      const imageRecords = [];
+      let added = 0;
+      let updated = 0;
+      for (const card of payload.heroes) {
+        let target = null;
+        if (mode === 'update') {
+          for (const key of [lower(card.nickname), lower(card.name)]) {
+            if (key && existingByKey.has(key)) {
+              target = existingByKey.get(key);
+              break;
+            }
+          }
+        }
+        const heroId = target ? target.id : newId('hero');
+        const imageIds = [];
+        for (const image of card.images) {
+          const id = newId('img');
+          imageIds.push(id);
+          imageRecords.push({
+            id,
+            heroId,
+            blob: image.blob,
+            mime: image.mime,
+            name: image.name,
+            size: image.size,
+            caption: image.caption,
+            createdAt: now,
+            updatedAt: now
+          });
+        }
+        if (target) {
+          if (card.hasNickname && card.nickname) target.nickname = card.nickname;
+          if (card.name) target.name = card.name;
+          if (card.element) target.element = card.element;
+          if (card.className) target.className = card.className;
+          if (card.acquisition) target.acquisition = card.acquisition;
+          if (card.patchVersion) target.patchVersion = card.patchVersion;
+          if (card.lastVerified) target.lastVerified = card.lastVerified;
+          if (card.notes) target.notes = card.notes;
+          if (card.hasStatus) target.status = card.status;
+          if (card.mechanicTags.length) {
+            target.mechanicTags = uniq([...(target.mechanicTags || []), ...card.mechanicTags]);
+          }
+          if (imageIds.length) target.imageIds = uniq([...(target.imageIds || []), ...imageIds]);
+          target.updatedAt = now;
+          updated += 1;
+        } else {
+          const hero = normalizeHero({
+            id: heroId,
+            nickname: card.nickname,
+            name: card.name,
+            element: card.element,
+            className: card.className,
+            acquisition: card.acquisition,
+            mechanicTags: card.mechanicTags,
+            notes: card.notes,
+            imageIds,
+            builds: [],
+            status: card.status,
+            patchVersion: card.patchVersion,
+            lastVerified: card.lastVerified,
+            createdAt: now,
+            updatedAt: now
+          });
+          nextState.heroes.push(hero);
+          if (mode === 'update') {
+            for (const key of [lower(hero.nickname), lower(hero.name)]) {
+              if (key && !existingByKey.has(key)) existingByKey.set(key, hero);
+            }
+          }
+          added += 1;
+        }
+      }
+      const previousState = state;
+      const previousSavedAt = lastSavedAt;
+      const previousRawState = localStorage.getItem(STORAGE_KEY);
+      state = nextState;
+      if (!persistState()) {
+        state = previousState;
+        lastSavedAt = previousSavedAt;
+        setBusy(false);
+        return;
+      }
+      try {
+        if (imageRecords.length) await dbPutImages(imageRecords);
+      } catch (dbError) {
+        console.error(dbError);
+        state = previousState;
+        lastSavedAt = previousSavedAt;
+        try {
+          if (previousRawState === null) localStorage.removeItem(STORAGE_KEY);
+          else localStorage.setItem(STORAGE_KEY, previousRawState);
+        } catch (restoreError) {
+          console.error(restoreError);
+          persistState({ silent: true });
+        }
+        updateSaveIndicator(previousSavedAt);
+        setBusy(false);
+        showToast('导入失败：图片写入本机图片库时出错，原有数据已保留。', 'error', 5600);
+        return;
+      }
+      await loadImageCache();
+      closeModal();
+      refreshPage({ preserveScroll: true, chrome: true });
+      showToast(`导入完成：新增 ${added} 位英雄，更新 ${updated} 位英雄，写入 ${imageRecords.length} 张图片。`, 'success', 4600);
+      if (payload.warnings.length) {
+        showToast(`文档中有 ${payload.warnings.length} 条提示：${payload.warnings[0]}${payload.warnings.length > 1 ? ' 等' : ''}`, 'warning', 6200);
+      }
+    } catch (error) {
+      console.error(error);
+      setBusy(false);
+      showToast(`导入失败：${error.message || '未知错误'}`, 'error', 5600);
+    }
+  }
+
   async function loadDemoData() {
     const hasData = state.heroes.length + state.sets.length + state.teams.length + state.counters.length > 0;
     if (hasData) {
       const confirmed = await confirmDialog({
         title: '载入示例数据？',
-        message: '这会替换当前全部记录，并清空本机浏览器中已保存的英雄图片。示例数据不包含任何游戏官方图片。',
+        message: '这会替换当前全部记录与角色排行，并清空本机浏览器中已保存的英雄图片。示例数据不包含任何游戏官方图片。',
         confirmText: '替换为示例数据',
         tone: 'danger'
       });
@@ -5033,7 +6049,7 @@
     const total = state.heroes.length + state.sets.length + state.teams.length + state.counters.length;
     const confirmed = await confirmDialog({
       title: '清空全部数据？',
-      message: `当前 ${total} 条记录以及本机保存的全部英雄图片都会被删除，无法撤销。建议先在数据中心导出 JSON 备份。`,
+      message: `当前 ${total} 条记录、角色排行以及本机保存的全部英雄图片都会被删除，无法撤销。建议先在数据中心导出 JSON 备份。`,
       confirmText: '清空全部数据',
       tone: 'danger'
     });
@@ -5059,6 +6075,7 @@
 
   function renderDataPage() {
     const totalRecords = state.heroes.length + state.sets.length + state.teams.length + state.counters.length;
+    const rankedCount = rankingHeroIds().length;
     const refs = referencedImages();
     const missing = missingImageReferences();
     const totalImageBytes = refs.reduce((sum, { record }) => sum + (record.size || record.blob?.size || 0), 0);
@@ -5072,7 +6089,14 @@
         heroes: ['...'],
         sets: ['...'],
         teams: ['...'],
-        counters: ['...']
+        counters: ['...'],
+        rankings: {
+          t0: ['hero_xxxx'],
+          t05: [],
+          t1: [],
+          t2: [],
+          t3: []
+        }
       },
       images: [{
         id: 'img_xxxx',
@@ -5088,7 +6112,7 @@
         <div class="page-head-copy">
           <div class="eyebrow">DATA & BACKUP</div>
           <h1 class="page-title">数据中心</h1>
-          <p class="page-subtitle">所有数据只保存在当前浏览器。JSON 导出会完整包含文本记录、图片引用、图片说明与 Base64 图片数据；导入后可恢复英雄图片和全部关联关系。</p>
+          <p class="page-subtitle">所有数据只保存在当前浏览器。JSON 导出会完整包含文本记录、角色排行、图片引用、图片说明与 Base64 图片数据；Word 模板可以批量导入英雄资料与嵌入图片，导入前都会先预览。</p>
         </div>
       </div>
       <div class="data-grid">
@@ -5097,11 +6121,11 @@
             <span class="data-card-icon">${icon('download', 20)}</span>
             <div>
               <h2 class="data-card-title">导出 JSON 备份</h2>
-              <p class="data-card-desc">含英雄图片 Base64 数据，可用于完整恢复或迁移设备。</p>
+              <p class="data-card-desc">含英雄图片 Base64 数据与角色排行，可用于完整恢复或迁移设备。</p>
             </div>
           </div>
           <div class="data-card-body">
-            导出会包含全部 ${totalRecords} 条文本记录、英雄 <code>imageIds</code> 引用顺序、图片说明与 ${refs.length} 张图片的 Base64 数据。图片文件不会写进 localStorage。
+            导出会包含全部 ${totalRecords} 条文本记录、角色排行（已分配 ${rankedCount} 位英雄）、英雄 <code>imageIds</code> 引用顺序、图片说明与 ${refs.length} 张图片的 Base64 数据。图片文件不会写进 localStorage。
           </div>
           <div class="data-facts">
             <div class="data-fact"><span>文本记录</span><strong>${totalRecords} 条</strong></div>
@@ -5123,13 +6147,41 @@
             </div>
           </div>
           <div class="data-card-body">
-            导入前会先校验数组结构与图片数据，并显示英雄 / 套装 / 配队 / 对策 / 图片数量。选择「替换」可完整恢复图片、引用与说明；选择「合并」会按 id 合并。
+            导入前会先校验数组结构、角色排行与图片数据，并显示英雄 / 套装 / 配队 / 对策 / 排行 / 图片数量。选择「替换」可完整恢复图片、引用与说明；选择「合并」会按 id 合并，排行以导入数据中的档位为准。
           </div>
           <div class="import-box">
-            <p class="field-hint" style="margin-bottom:9px">支持导出格式与包含 heroes / sets / teams / counters 的原始对象。图片需以 dataUrl 形式包含在 JSON 的 images 数组中。</p>
+            <p class="field-hint" style="margin-bottom:9px">支持导出格式与包含 heroes / sets / teams / counters / rankings 的原始对象。图片需以 dataUrl 形式包含在 JSON 的 images 数组中。</p>
             <div class="action-row">
               <button class="btn btn-primary" type="button" data-action="import-json">${icon('file-text', 16)}选择 JSON 文件</button>
               <a class="btn btn-ghost" href="samples/example-data.json" download>${icon('download', 15)}下载示例 JSON</a>
+            </div>
+          </div>
+        </section>
+
+        <section class="card data-card is-wide">
+          <div class="data-card-head">
+            <span class="data-card-icon">${icon('file-text', 20)}</span>
+            <div>
+              <h2 class="data-card-title">从 Word 模板导入英雄</h2>
+              <p class="data-card-desc">用 .docx 文档批量录入英雄资料和图片资料，导入前先预览识别结果。</p>
+            </div>
+          </div>
+          <div class="docx-import-layout">
+            <div class="docx-import-copy">
+              <div class="data-card-body">模板使用「字段名 | 填写内容」的两列表格记录英雄文本，在「英雄图片资料」标题后插入本地图片；图片下方另起一段写「说明：图片说明」即可保存图片说明。支持一次导入多位英雄，可新增或按昵称 / 正式名更新。</div>
+              <ul class="data-note-list">
+                <li>${icon('circle-check', 15)}<span>支持 <code>昵称 / 外号</code>、<code>正式名</code>、<code>属性</code>、<code>职业</code>、<code>获取方式</code>、标签、状态、版本、验证日期和备注；属性与职业可以填写自定义文字。</span></li>
+                <li>${icon('circle-check', 15)}<span>Word 文件在本机浏览器内解析，图片会写入本机 IndexedDB，不会上传到服务器。</span></li>
+                <li>${icon('circle-check', 15)}<span>仅导入英雄资料和图片，不包含配装方案、套装、配队或对策；支持 .docx，不支持旧版 .doc。</span></li>
+              </ul>
+            </div>
+            <div class="import-box">
+              <p class="field-hint">下载模板编辑后保存为 .docx；示例文档包含两位示例英雄和占位图片，可直接导入体验。</p>
+              <div class="action-row">
+                <button class="btn btn-primary" type="button" data-action="import-docx">${icon('file-text', 16)}选择 Word 文件</button>
+                <a class="btn btn-ghost" href="samples/hero-import-template.docx" download>${icon('download', 15)}下载空白模板</a>
+                <a class="btn btn-ghost" href="samples/hero-import-example.docx" download>${icon('download', 15)}下载示例文档</a>
+              </div>
             </div>
           </div>
         </section>
@@ -5142,7 +6194,7 @@
               <p class="data-card-desc">不包含任何游戏官方图片，仅用于演示字段与页面效果。</p>
             </div>
           </div>
-          <div class="data-card-body">示例包含 4 位英雄、12 个套装、2 套配队和 2 条对策。首次打开应用时会自动载入；也可以在这里重新载入。示例中的配队会展示结构缺口，图片全部为空，等待你上传自己的资料。</div>
+          <div class="data-card-body">示例包含 4 位英雄、12 个套装、2 套配队、2 条对策和一份五档角色排行示例。首次打开应用时会自动载入；也可以在这里重新载入。示例中的配队会展示结构缺口，图片全部为空，等待你上传自己的资料。</div>
           <div class="action-row">
             <button class="btn btn-secondary" type="button" data-action="load-demo">${icon('refresh', 16)}载入示例数据</button>
           </div>
@@ -5172,12 +6224,14 @@
             <span class="data-card-icon">${icon('file-text', 20)}</span>
             <div>
               <h2 class="data-card-title">JSON 导出格式</h2>
-              <p class="data-card-desc">首版导出的文件结构如下；导入时会兼容直接包含四个数组的原始对象。</p>
+              <p class="data-card-desc">首版导出的文件结构如下；导入时会兼容直接包含四个数组的原始对象（rankings 可省略）。</p>
             </div>
           </div>
           <pre class="format-pre">${esc(JSON.stringify(formatExample, null, 2))}</pre>
           <ul class="data-note-list">
             <li>${icon('circle-check', 15)}<span>Hero 记录里的 <code>imageIds</code> 只保存图片引用与显示顺序；图片说明和 Blob 存在于 IndexedDB / 导出文件的 <code>images</code> 中。</span></li>
+            <li>${icon('circle-check', 15)}<span><code>rankings</code> 使用 <code>t0</code> / <code>t05</code> / <code>t1</code> / <code>t2</code> / <code>t3</code> 五个数组保存英雄 id；同一英雄只出现在一个档位，合并导入时以备份中的档位为准。</span></li>
+            <li>${icon('circle-check', 15)}<span>Word 模板导入只写入英雄字段与嵌入图片；配装方案、套装、配队和对策仍需在应用内编辑，或通过 JSON 备份导入。</span></li>
             <li>${icon('circle-check', 15)}<span>首次版本不包含只读分享链接，也不包含爬取全英雄图鉴、自动胜率推荐、伤害计算器、装备 OCR 或社区投稿投票。</span></li>
             <li>${icon('circle-check', 15)}<span>导入的图片数据只接受常见图片 MIME，并会校验 Base64 结构；图片仍只保存在当前浏览器。</span></li>
           </ul>
@@ -5217,7 +6271,7 @@
       filters.sets = { q: route.query.get('q') || '', pieces: '', statType: '', tag: '', status: '' };
     }
     if (top === 'heroes' && route.query.has('tag')) {
-      filters.heroes = { q: '', tag: route.query.get('tag') || '', status: '' };
+      filters.heroes = { q: '', element: '', tag: route.query.get('tag') || '', status: '' };
     }
     if (top === 'teams' && route.query.has('mode')) {
       const mode = normalizeModes([route.query.get('mode') || ''])[0] || '';
@@ -5233,6 +6287,9 @@
     const hasExtra = route.parts.length > 2;
     if (top === 'overview' && !sub) {
       return { title: '总览', activeKey: 'overview', html: renderOverviewPage() };
+    }
+    if (top === 'rankings' && !sub) {
+      return { title: '角色排行', activeKey: 'rankings', html: renderRankingsPage() };
     }
     if (top === 'heroes' && !hasExtra) {
       if (!sub) return { title: '英雄库', activeKey: 'heroes', html: renderHeroesPage() };
@@ -5331,7 +6388,7 @@
   }
 
   function clearFilterGroup(group) {
-    if (group === 'heroes') filters.heroes = { q: '', tag: '', status: '' };
+    if (group === 'heroes') filters.heroes = { q: '', element: '', tag: '', status: '' };
     else if (group === 'sets') filters.sets = { q: '', pieces: '', statType: '', tag: '', status: '' };
     else if (group === 'teams') filters.teams = { q: '', mode: '', tag: '', status: '' };
     else if (group === 'counters') filters.counters = { q: '', tag: '', status: '' };
@@ -5360,6 +6417,8 @@
     'lightbox-next': () => stepLightbox(1),
 
     'clear-hero-filters': () => clearFilterGroup('heroes'),
+    'edit-rank-tier': (element) => openRankTierEditModal(element.dataset.tier),
+    'save-rank-tier': (element) => saveRankTierFromModal(element.dataset.tier),
     'upload-hero-images': (element) => pickFiles({ multiple: true, accept: 'image/*' }, (files) => uploadHeroImages(element.dataset.heroId, files)),
     'edit-hero': (element) => openHeroEditModal(element.dataset.heroId),
     'add-hero-build': (element) => openHeroTierModal(element.dataset.heroId, '', element.dataset.tier || 'high'),
@@ -5417,6 +6476,8 @@
     'export-json': () => exportAllData(),
     'import-json': () => handleImportFilePick(),
     'confirm-import': () => confirmImportFromModal(),
+    'import-docx': () => handleDocxTemplateFilePick(),
+    'confirm-docx-import': () => confirmDocxImportFromModal(),
     'load-demo': () => loadDemoData(),
     'clear-data': () => clearAllData()
   };
@@ -5469,6 +6530,10 @@
       updateLookupFilter(element);
       return;
     }
+    if (element.matches('[data-rank-search]')) {
+      filterRankPickRows(element);
+      return;
+    }
     if (element.closest('#team-form') && element.tagName !== 'SELECT'
       && !element.matches('input[type="checkbox"], input[type="radio"]')) {
       updateTeamDraftFromControl(element);
@@ -5502,6 +6567,10 @@
     }
     if (element.matches('[data-image-caption]')) {
       saveImageCaption(element);
+      return;
+    }
+    if (element.matches('[data-rank-pick]')) {
+      updateRankPickCount();
       return;
     }
     if (element.closest('#team-form')) {

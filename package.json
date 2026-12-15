@@ -1,8 +1,8 @@
 {
   "name": "e7-personal-kb",
-  "version": "1.3.0",
+  "version": "1.5.0",
   "private": true,
-  "description": "第七史诗个人攻略知识库：纯前端、本地优先的英雄资料、多套配装、套装图鉴、配队与对策笔记",
+  "description": "第七史诗个人攻略知识库：纯前端、本地优先的英雄资料与属性筛选、角色排行、Word 模板导入、多套配装、套装图鉴、配队与对策笔记",
   "type": "module",
   "scripts": {
     "start": "node server.mjs"
