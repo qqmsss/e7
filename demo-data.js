@@ -5,6 +5,11 @@
  */
 window.E7KB_DEMO_DATA = {
   schemaVersion: 1,
+  overview: {
+    eyebrow: "EPIC SEVEN · PERSONAL KNOWLEDGE BASE",
+    title: "把每一场对局，\n变成*可复用的判断*。",
+    description: "英雄图片资料、套装加成、配队门槛与威胁对策，全部保存在你这台设备的浏览器里。无需登录，也没有服务器。先记录，再在 BP 和配装时快速翻回来。"
+  },
   heroes: [
     {
       id: "hero_iseria",
@@ -14,7 +19,41 @@ window.E7KB_DEMO_DATA = {
       className: "魔导士",
       acquisition: "圣约召唤",
       mechanicTags: ["破甲", "驱散", "冷却重置", "追加回合"],
+      counterHeroIds: ["hero_vildred", "hero_diene"],
+      counteredByHeroIds: ["hero_angelica"],
+      counterReasons: {
+        "hero_vildred": "破甲与驱散先手压制维尔德的护盾循环。",
+        "hero_diene": "冷却重置配合追加回合，抢在迪埃妮开大前处理。"
+      },
+      counteredByReasons: {
+        "hero_angelica": "安洁莉卡的高频免疫与治疗会拖过我的爆发窗口。"
+      },
+      synergyHeroIds: ["hero_diene"],
+      synergyNotes: {
+        "hero_diene": "木飞剑先手破甲 / 驱散，水琴接拉条让主 C 抢先收尾。"
+      },
       notes: "示例条目：以破甲、驱散和帮助队友追加行动为核心。具体技能描述请按游戏内当前版本核对。",
+      baseInfo: {
+        star: 6,
+        constellation: "射手座",
+        attack: 1228,
+        health: 4321,
+        defense: 600,
+        speed: 122,
+        critRate: 15,
+        critDamage: 150,
+        effectHit: 0,
+        effectResistance: 20,
+        imprintSss: "全队攻击力 +12%（示例）",
+        imprintConcentration: "自身攻击力 +8%（示例）",
+        exclusiveEquipment: "示例专属装备：提升先手稳定性（示例占位）"
+      },
+      artifacts: [
+        { id: "hero_artifact_iseria_1", name: "示例神器A", reason: "提升攻击与暴击，适合先手破甲（示例占位）。" }
+      ],
+      skills: [
+        { id: "hero_skill_iseria_1", name: "先手破甲（示例）", info: "抢先破甲并为队友创造追加行动机会。", soulBurn: "灵魂燃烧示例：延长破甲并提高命中。", transform: "本示例没有变身后技能变化。", priority: "最高" }
+      ],
       imageIds: [],
       builds: [
         {
@@ -125,7 +164,31 @@ window.E7KB_DEMO_DATA = {
       className: "精灵师",
       acquisition: "限定召唤",
       mechanicTags: ["拉条", "免疫/护盾"],
+      counterHeroIds: [],
+      counteredByHeroIds: ["hero_iseria"],
+      counteredByReasons: {
+        "hero_iseria": "伊瑟里亚的驱散会先拆掉我的护盾，再打出破甲。"
+      },
+      synergyHeroIds: ["hero_iseria"],
+      synergyNotes: {
+        "hero_iseria": "木飞剑先手破甲 / 驱散，水琴接拉条让主 C 抢先收尾。"
+      },
       notes: "示例条目：先手拉条并提供护盾/保护。技能细节与获取方式请按当前版本核对。",
+      baseInfo: {
+        star: 6,
+        constellation: "处女座",
+        attack: 900,
+        health: 5200,
+        defense: 640,
+        speed: 110,
+        critRate: 15,
+        critDamage: 150,
+        effectHit: 0,
+        effectResistance: 20,
+        imprintSss: "全队生命值 +12%（示例）",
+        imprintConcentration: "自身速度 +8%（示例）",
+        exclusiveEquipment: "示例专属装备：提升辅助能力（示例占位）"
+      },
       imageIds: [],
       builds: [
         {
@@ -189,7 +252,38 @@ window.E7KB_DEMO_DATA = {
       className: "精灵师",
       acquisition: "月光召唤",
       mechanicTags: ["免疫/护盾", "驱散", "复活"],
+      counterHeroIds: ["hero_iseria", "hero_vildred"],
+      counteredByHeroIds: [],
+      counterReasons: {
+        "hero_iseria": "持续驱散与复活能力可以扛住伊瑟里亚的破甲爆发。",
+        "hero_vildred": "免疫护盾覆盖维尔德的先手，拖入持久战后反打。"
+      },
+      synergyHeroIds: ["hero_vildred"],
+      synergyNotes: {
+        "hero_vildred": "光天使提供免疫与复活兜底，暗帝负责收尾输出。"
+      },
       notes: "示例条目：以保护、驱散与复活为核心。请按当前版本核对技能与获取方式。",
+      baseInfo: {
+        star: 6,
+        constellation: "双鱼座",
+        attack: 860,
+        health: 6100,
+        defense: 720,
+        speed: 108,
+        critRate: 15,
+        critDamage: 150,
+        effectHit: 0,
+        effectResistance: 30,
+        imprintSss: "全队防御力 +12%（示例）",
+        imprintConcentration: "自身生命值 +8%（示例）",
+        exclusiveEquipment: "示例专属装备：强化保护与驱散（示例占位）"
+      },
+      artifacts: [
+        { id: "hero_artifact_angelica_1", name: "示例神器B", reason: "提升防护能力，适合保护与复活位（示例占位）。" }
+      ],
+      skills: [
+        { id: "hero_skill_angelica_1", name: "保护结界（示例）", info: "为队伍提供防护并驱散不利状态。", soulBurn: "灵魂燃烧示例：延长防护效果。", transform: "本示例没有变身后技能变化。", priority: "技能3 ＞ 技能2 ＞ 技能1" }
+      ],
       imageIds: [],
       builds: [
         {
@@ -254,7 +348,32 @@ window.E7KB_DEMO_DATA = {
       className: "盗贼",
       acquisition: "月光召唤",
       mechanicTags: ["灭亡", "追加回合"],
+      counterHeroIds: [],
+      counteredByHeroIds: ["hero_iseria", "hero_angelica"],
+      counteredByReasons: {
+        "hero_iseria": "伊瑟里亚先手破甲驱散，能打断我的追加回合节奏。",
+        "hero_angelica": "安洁莉卡的免疫与复活让灭亡收尾难以奏效。"
+      },
+      synergyHeroIds: ["hero_angelica"],
+      synergyNotes: {
+        "hero_angelica": "光天使提供免疫与复活兜底，暗帝负责收尾输出。"
+      },
       notes: "示例条目：以收尾伤害与灭亡为核心。技能细节请按当前版本核对。",
+      baseInfo: {
+        star: 6,
+        constellation: "白羊座",
+        attack: 1300,
+        health: 4100,
+        defense: 520,
+        speed: 128,
+        critRate: 15,
+        critDamage: 150,
+        effectHit: 0,
+        effectResistance: 0,
+        imprintSss: "全队暴击率 +8%（示例）",
+        imprintConcentration: "自身攻击力 +8%（示例）",
+        exclusiveEquipment: "示例专属装备：提升收尾爆发（示例占位）"
+      },
       imageIds: [],
       builds: [
         {
@@ -614,10 +733,40 @@ window.E7KB_DEMO_DATA = {
     }
   ],
   rankings: {
-    t0: ["hero_iseria", "hero_angelica"],
-    t05: ["hero_diene"],
-    t1: ["hero_vildred"],
-    t2: [],
-    t3: []
+    overall: {
+      t0: ["hero_iseria", "hero_angelica"],
+      t05: ["hero_diene"],
+      t1: ["hero_vildred"],
+      t2: [],
+      t3: []
+    },
+    pve: {
+      t0: ["hero_vildred"],
+      t05: ["hero_iseria"],
+      t1: ["hero_diene", "hero_angelica"],
+      t2: [],
+      t3: []
+    },
+    gvg: {
+      t0: ["hero_angelica", "hero_diene"],
+      t05: ["hero_iseria"],
+      t1: ["hero_vildred"],
+      t2: [],
+      t3: []
+    },
+    rta: {
+      t0: ["hero_iseria"],
+      t05: ["hero_diene", "hero_vildred"],
+      t1: ["hero_angelica"],
+      t2: [],
+      t3: []
+    },
+    arena: {
+      t0: ["hero_vildred", "hero_iseria"],
+      t05: ["hero_diene"],
+      t1: ["hero_angelica"],
+      t2: [],
+      t3: []
+    }
   }
 };
