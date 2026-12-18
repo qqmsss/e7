@@ -8,7 +8,7 @@
   'use strict';
 
   const APP_NAME = '第七史诗 · 个人攻略知识库';
-  const APP_VERSION = '1.9.4';
+  const APP_VERSION = '1.9.5';
   const SCHEMA_VERSION = 1;
   const STORAGE_KEY = 'e7kb.state.v1';
   const THEME_KEY = 'e7kb.theme.v1';
@@ -582,7 +582,7 @@
       counteredByHeroIds: cleanStringArray(r.counteredByHeroIds ?? r.counteredBy ?? r.isCounteredBy),
       counterReasons: normalizeReasonMap(r.counterReasons ?? r.counterNotes),
       counteredByReasons: normalizeReasonMap(r.counteredByReasons ?? r.counteredByNotes),
-      // 配合关系是对称的：synergyHeroIds = 能与本英雄搭配出场的英雄；synergyNotes 记录配合方式（互为镜像）。
+      // 可搭配关系属于每个英雄自己（互相独立）：synergyHeroIds = 本英雄能搭配出场的英雄；synergyNotes 记录本英雄的配合方式。
       synergyHeroIds: cleanStringArray(r.synergyHeroIds ?? r.partnerHeroIds ?? r.synergyPartners ?? r.partners),
       synergyNotes: normalizeReasonMap(r.synergyNotes ?? r.synergyReasons ?? r.partnerNotes),
       notes: text(r.notes),
@@ -854,19 +854,7 @@
         }
       }
     }
-    // 配合方式同样在两端镜像：任一端填写后另一端也能读到。
-    for (const hero of heroes) {
-      for (const partnerId of hero.synergyHeroIds) {
-        const partner = heroes.find((item) => item.id === partnerId);
-        if (partner) {
-          const note = clean(hero.synergyNotes[partnerId] || partner.synergyNotes[hero.id] || '');
-          if (note) {
-            hero.synergyNotes[partnerId] = note;
-            partner.synergyNotes[hero.id] = note;
-          }
-        }
-      }
-    }
+    // 可搭配英雄与配合方式只属于各英雄自身，不做两端镜像。
     const rankings = normalizeRankings(data.rankings);
     for (const mode of RANK_MODES) {
       for (const tier of RANK_TIERS) {
@@ -883,7 +871,8 @@
     };
   }
 
-  // 双向补齐「对策 / 被对策」，并对称补齐「配合英雄」：任一方向记录了关系，另一端都会自动出现。
+  // 双向补齐「对策 / 被对策」：任一方向记录了关系，另一端都会自动出现。
+  // 「可搭配（配合英雄）」互相独立：只清理无效 id 与孤立配合方式，不再补齐到对方。
   // 同时剔除自引用与不存在的英雄 id，保证导入的旧数据也能正确显示。
   function reconcileHeroCounterRelations(heroes, options = {}) {
     const { warnOnSelf = true } = options;
@@ -935,29 +924,14 @@
         const source = byId.get(sourceId);
         if (source && !source.counterHeroIds.includes(hero.id)) source.counterHeroIds.push(hero.id);
       }
-      for (const partnerId of hero.synergyHeroIds) {
-        const partner = byId.get(partnerId);
-        if (partner && !partner.synergyHeroIds.includes(hero.id)) partner.synergyHeroIds.push(hero.id);
-      }
-    }
-    // 对称补齐后再镜像一次配合方式，覆盖「对方刚被补上关系、备注只写在单侧」的情况。
-    for (const hero of heroes) {
-      for (const partnerId of hero.synergyHeroIds) {
-        const partner = byId.get(partnerId);
-        if (!partner) continue;
-        const note = clean(hero.synergyNotes[partnerId] || partner.synergyNotes[hero.id] || '');
-        if (note) {
-          hero.synergyNotes[partnerId] = note;
-          partner.synergyNotes[hero.id] = note;
-        }
-      }
     }
     if (warnOnSelf && removedSelf) showToast('已忽略英雄「对策 / 配合自己」的无效关系。', 'info');
     return heroes;
   }
 
-  // 编辑英雄时，把「取消勾选」的关系同步从对方记录中删除；
-  // 新增的关系由 reconcileHeroCounterRelations 负责补齐。
+  // 编辑英雄时，把「取消勾选」的对策 / 被对策关系同步从对方记录中删除；
+  // 新增的对策关系由 reconcileHeroCounterRelations 负责补齐。
+  // 「可搭配」互相独立：移除时只清理本英雄的配合方式，不改动对方记录。
   function applyHeroRelationChanges(heroId, previous, current) {
     const removedCounter = (previous?.counterHeroIds || []).filter((id) => !(current.counterHeroIds || []).includes(id));
     const removedCounteredBy = (previous?.counteredByHeroIds || []).filter((id) => !(current.counteredByHeroIds || []).includes(id));
@@ -973,10 +947,7 @@
       delete current.counteredByReasons?.[id];
     }
     for (const id of removedSynergy) {
-      const other = findHero(id);
-      if (other) other.synergyHeroIds = (other.synergyHeroIds || []).filter((item) => item !== heroId);
       delete current.synergyNotes?.[id];
-      if (other && other.synergyNotes) delete other.synergyNotes[heroId];
     }
     // 反向记录的原因也随关系一起移除。
     for (const id of removedCounter) {
@@ -989,18 +960,18 @@
     }
   }
 
-  // 一个关系的原因在两端互为镜像：
+  // 原因在两端互为镜像：
   // A.counterReasons[B] === B.counteredByReasons[A]
   // A.counteredByReasons[B] === B.counterReasons[A]
-  // 配合方式同样对称：A.synergyNotes[B] === B.synergyNotes[A]
   // 读取时优先本端记录，缺失则回退到对端，保证任一方向填写后两侧都能看到。
+  // 可搭配的配合方式只读取本英雄自己的 synergyNotes，不读取对方记录。
   function relationReason(hero, field, targetId) {
     const own = hero && hero[field] ? hero[field][targetId] : '';
     if (own) return own;
+    if (field === 'synergyNotes') return '';
     const target = findHero(targetId);
     if (!target || !hero || target.id === hero.id) return '';
-    const mirrorField = field === 'counterReasons' ? 'counteredByReasons'
-      : (field === 'counteredByReasons' ? 'counterReasons' : field);
+    const mirrorField = field === 'counterReasons' ? 'counteredByReasons' : 'counterReasons';
     return target[mirrorField]?.[hero.id] || '';
   }
 
@@ -1035,18 +1006,11 @@
         delete source.counterReasons[hero.id];
       }
     }
+    // 可搭配的配合方式只保留在本英雄：仅清理空白条目，不写入对方。
     for (const partnerId of hero.synergyHeroIds || []) {
-      const partner = findHero(partnerId);
-      if (!partner || partner.id === hero.id) continue;
-      partner.synergyNotes = partner.synergyNotes || {};
       const note = clean(hero.synergyNotes[partnerId] || '');
-      if (note) {
-        hero.synergyNotes[partnerId] = note;
-        partner.synergyNotes[hero.id] = note;
-      } else {
-        delete hero.synergyNotes[partnerId];
-        delete partner.synergyNotes[hero.id];
-      }
+      if (note) hero.synergyNotes[partnerId] = note;
+      else delete hero.synergyNotes[partnerId];
     }
   }
 
@@ -2446,7 +2410,8 @@
     if (row) row.remove();
   }
 
-  // 英雄之间的关系选择器：对策 / 被对策 / 配合英雄都可在英雄表单或「编辑关系」弹窗里勾选，保存时自动同步对端。
+  // 英雄之间的关系选择器：对策 / 被对策 / 配合英雄都可在英雄表单或「编辑关系」弹窗里勾选。
+  // 支持按关键词、属性、职业下拉组合筛选，筛选只影响显示，不影响已勾选状态。
   function heroRelationPicker(field, hero = {}, options = {}) {
     const { label = '', hint = '' } = options;
     const isSynergy = field === 'synergyHeroIds';
@@ -2458,7 +2423,7 @@
     const rows = candidates.map((item) => {
       const searchText = [heroTitle(item), heroFormalName(item), item.element, item.className, item.mechanicTags.join(' ')].join(' ').toLowerCase();
       const reason = relationReason(hero, reasonField, item.id);
-      return `<div class="relation-pick-row${heroUnownedClass(item)}" data-relation-row data-relation-search="${esc(searchText)}">
+      return `<div class="relation-pick-row${heroUnownedClass(item)}" data-relation-row data-relation-search="${esc(searchText)}" data-hero-element="${esc(item.element || '')}" data-hero-class="${esc(item.className || '')}">
         <label class="relation-pick-label">
           <input type="checkbox" name="${field}" value="${esc(item.id)}" data-relation-pick${selected.has(item.id) ? ' checked' : ''}>
           ${heroThumb(item, 'sm')}
@@ -2470,27 +2435,61 @@
         <input class="input input-sm relation-reason-input" type="text" data-relation-reason="${reasonField}:${esc(item.id)}" value="${esc(reason)}" placeholder="${esc(reasonHint)}" aria-label="${esc(heroTitle(item))}的${reasonLabel}" autocomplete="off">
       </div>`;
     }).join('');
+    const body = candidates.length
+      ? `<div class="input-affix">${icon('search', 16)}<input class="input" id="relation-search-${field}" type="search" data-relation-search placeholder="搜索英雄昵称 / 正式名 / 属性 / 职业" autocomplete="off"></div>
+        <div class="relation-picker-filters">
+          <label class="atlas-filter"><span>属性</span>
+            <select class="select select-sm" data-relation-element data-relation-filter="element" aria-label="${esc(label)}按属性筛选英雄">${selectOptions(allHeroElements(), '', '全部属性')}</select>
+          </label>
+          <label class="atlas-filter"><span>职业</span>
+            <select class="select select-sm" data-relation-class data-relation-filter="class" aria-label="${esc(label)}按职业筛选英雄">${selectOptions(allHeroClasses(), '', '全部职业')}</select>
+          </label>
+          <button class="atlas-filter-reset" type="button" data-action="relation-reset-filter" data-relation-reset hidden>${icon('refresh', 12)}重置筛选</button>
+        </div>
+        <div class="relation-pick-list" data-relation-list>${rows}</div>
+        <p class="field-hint relation-noresult" data-relation-noresult hidden>没有匹配的英雄，换个关键词或筛选条件试试。</p>`
+      : `<div class="relation-pick-list" data-relation-list><span class="section-desc">英雄库中暂时没有其它英雄。</span></div>`;
     return `<div class="field relation-picker" data-relation-picker="${field}">
-      <label class="field-label" for="relation-search-${field}">${esc(label)} <small>已选 <strong data-relation-count>${selected.size}</strong> 位 · 可搜索</small></label>
-      <div class="input-affix">${icon('search', 16)}<input class="input" id="relation-search-${field}" type="search" data-relation-search placeholder="搜索英雄昵称 / 正式名 / 属性 / 职业" autocomplete="off"></div>
+      <label class="field-label" for="relation-search-${field}">${esc(label)} <small>已选 <strong data-relation-count>${selected.size}</strong> 位 · 可按属性 / 职业筛选</small></label>
+      ${body}
       <p class="field-hint">${esc(hint)}</p>
-      <div class="relation-pick-list" data-relation-list>${rows || '<span class="section-desc">英雄库中暂时没有其它英雄。</span>'}</div>
-      <p class="field-hint relation-noresult" data-relation-noresult hidden>没有匹配的英雄。</p>
     </div>`;
   }
 
-  function filterRelationRows(input) {
-    const picker = input.closest('[data-relation-picker]');
+  function filterRelationRows(element) {
+    const picker = element && element.closest ? element.closest('[data-relation-picker]') : null;
     if (!picker) return;
-    const query = clean(input.value).toLowerCase();
+    const searchInput = picker.querySelector('[data-relation-search]');
+    const elementSelect = picker.querySelector('[data-relation-element]');
+    const classSelect = picker.querySelector('[data-relation-class]');
+    const query = clean(searchInput ? searchInput.value : '').toLowerCase();
+    const elementFilter = clean(elementSelect ? elementSelect.value : '');
+    const classFilter = clean(classSelect ? classSelect.value : '');
     let visible = 0;
     picker.querySelectorAll('[data-relation-row]').forEach((row) => {
-      const match = !query || text(row.dataset.relationSearch).toLowerCase().includes(query);
+      const match = (!query || text(row.dataset.relationSearch).toLowerCase().includes(query))
+        && (!elementFilter || clean(row.dataset.heroElement) === elementFilter)
+        && (!classFilter || clean(row.dataset.heroClass) === classFilter);
       row.hidden = !match;
       if (match) visible += 1;
     });
     const noResult = picker.querySelector('[data-relation-noresult]');
     if (noResult) noResult.hidden = visible > 0;
+    const reset = picker.querySelector('[data-relation-reset]');
+    if (reset) reset.hidden = !(query || elementFilter || classFilter);
+  }
+
+  function resetRelationFilters(button) {
+    const picker = button && button.closest ? button.closest('[data-relation-picker]') : null;
+    if (!picker) return;
+    const searchInput = picker.querySelector('[data-relation-search]');
+    const elementSelect = picker.querySelector('[data-relation-element]');
+    const classSelect = picker.querySelector('[data-relation-class]');
+    if (searchInput) searchInput.value = '';
+    if (elementSelect) elementSelect.value = '';
+    if (classSelect) classSelect.value = '';
+    filterRelationRows(picker.querySelector('[data-relation-search]') || picker);
+    if (searchInput) searchInput.focus();
   }
 
   function updateRelationCount(element) {
@@ -2500,61 +2499,11 @@
     countEl.textContent = String(picker.querySelectorAll('[data-relation-pick]:checked').length);
   }
 
-  function heroFormFields(hero = {}) {
-    const tags = Array.isArray(hero.mechanicTags) ? hero.mechanicTags : [];
-    const selectedTags = new Set(tags);
-    const customTags = tags.filter((tag) => !MECHANIC_TAGS.includes(tag));
-    const currentStatus = normalizeStatus(hero.status);
-    const heroOwnedNow = heroOwned(hero);
-    const strengthMode = DEFAULT_RANK_MODE;
-    const strengthTier = hero.id ? (rankingTierForHero(hero.id, strengthMode)?.key || '') : '';
-    const rankMap = hero.id
-      ? Object.fromEntries(RANK_MODES.map((mode) => [mode.key, rankingTierForHero(hero.id, mode.key)?.key || '']))
-      : {};
+  // 基础信息字段：英雄新建 / 编辑资料表单与「编辑基础信息」独立弹窗共用，保证两处字段一致。
+  function heroBaseFormFields(hero = {}) {
     const base = normalizeHeroBaseInfo(hero.baseInfo || {});
     const statValues = base;
-    return `<div class="form-stack">
-      <div class="form-section">
-        <h3 class="form-section-title">身份信息</h3>
-        <div class="form-grid two">
-          <div class="field">
-            <label class="field-label" for="hero-nickname">昵称 / 外号 <small>必填，用于列表展示与搜索</small></label>
-            <input class="input" id="hero-nickname" name="nickname" value="${esc(hero.nickname || '')}" placeholder="例如：木飞剑" required autocomplete="off" autofocus>
-          </div>
-          <div class="field">
-            <label class="field-label" for="hero-name">正式名 <small>可选</small></label>
-            <input class="input" id="hero-name" name="name" value="${esc(hero.name || '')}" placeholder="例如：伊赛丽亚" autocomplete="off">
-          </div>
-          <div class="field">
-            <label class="field-label" for="hero-acquisition">获取方式</label>
-            <input class="input" id="hero-acquisition" name="acquisition" list="acquisition-options" value="${esc(hero.acquisition || '')}" placeholder="例如：圣约召唤 / 月光缘分" autocomplete="off">
-            <datalist id="acquisition-options">${ACQUISITIONS.map((item) => `<option value="${esc(item)}"></option>`).join('')}</datalist>
-          </div>
-          <div class="field">
-            <label class="field-label" for="hero-owned">持有状态 <small>未持有：图标与名称全局变灰</small></label>
-            <select class="select" id="hero-owned" name="owned">
-              <option value="true"${heroOwnedNow ? ' selected' : ''}>已持有</option>
-              <option value="false"${heroOwnedNow ? '' : ' selected'}>未持有</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label" for="hero-strength-mode">排行模式 <small>切换后显示该模式的档位</small></label>
-            <select class="select" id="hero-strength-mode" name="strengthMode" data-rank-mode-select>
-              ${RANK_MODES.map((mode) => `<option value="${mode.key}"${strengthMode === mode.key ? ' selected' : ''}>${esc(mode.label)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label" for="hero-strength-tier">强度档位 <small>对应「角色排行」，保存时同步到所选模式</small></label>
-            <select class="select" id="hero-strength-tier" name="strengthTier" data-strength-tier data-rank-map="${esc(JSON.stringify(rankMap))}">
-              <option value="">未分档</option>
-              ${RANK_TIERS.map((tier) => `<option value="${tier.key}"${strengthTier === tier.key ? ' selected' : ''}>${esc(tier.label)} · ${esc(tier.name)}</option>`).join('')}
-            </select>
-          </div>
-        </div>
-      </div>
-      <div class="form-section">
-        <h3 class="form-section-title">基础信息</h3>
-        <p class="field-hint">录入英雄面板上的基础数值；百分比直接填写数字（例如 15 表示 15%）。属性、职业和星座也会显示在英雄详情页。</p>
+    return `<p class="field-hint">录入英雄面板上的基础数值；百分比直接填写数字（例如 15 表示 15%）。属性、职业和星座也会显示在英雄详情页。</p>
         <div class="form-grid three">
           <div class="field">
             <label class="field-label" for="hero-base-star">基础星级</label>
@@ -2609,7 +2558,62 @@
         <div class="field">
           <label class="field-label" for="hero-exclusive">专属装备信息</label>
           <textarea class="textarea" id="hero-exclusive" name="exclusiveEquipment" rows="2" placeholder="专属装备名称、强化效果或获取条件">${esc(base.exclusiveEquipment)}</textarea>
+        </div>`;
+  }
+
+  function heroFormFields(hero = {}) {
+    const tags = Array.isArray(hero.mechanicTags) ? hero.mechanicTags : [];
+    const selectedTags = new Set(tags);
+    const customTags = tags.filter((tag) => !MECHANIC_TAGS.includes(tag));
+    const currentStatus = normalizeStatus(hero.status);
+    const heroOwnedNow = heroOwned(hero);
+    const strengthMode = DEFAULT_RANK_MODE;
+    const strengthTier = hero.id ? (rankingTierForHero(hero.id, strengthMode)?.key || '') : '';
+    const rankMap = hero.id
+      ? Object.fromEntries(RANK_MODES.map((mode) => [mode.key, rankingTierForHero(hero.id, mode.key)?.key || '']))
+      : {};
+    return `<div class="form-stack">
+      <div class="form-section">
+        <h3 class="form-section-title">身份信息</h3>
+        <div class="form-grid two">
+          <div class="field">
+            <label class="field-label" for="hero-nickname">昵称 / 外号 <small>必填，用于列表展示与搜索</small></label>
+            <input class="input" id="hero-nickname" name="nickname" value="${esc(hero.nickname || '')}" placeholder="例如：木飞剑" required autocomplete="off" autofocus>
+          </div>
+          <div class="field">
+            <label class="field-label" for="hero-name">正式名 <small>可选</small></label>
+            <input class="input" id="hero-name" name="name" value="${esc(hero.name || '')}" placeholder="例如：伊赛丽亚" autocomplete="off">
+          </div>
+          <div class="field">
+            <label class="field-label" for="hero-acquisition">获取方式</label>
+            <input class="input" id="hero-acquisition" name="acquisition" list="acquisition-options" value="${esc(hero.acquisition || '')}" placeholder="例如：圣约召唤 / 月光缘分" autocomplete="off">
+            <datalist id="acquisition-options">${ACQUISITIONS.map((item) => `<option value="${esc(item)}"></option>`).join('')}</datalist>
+          </div>
+          <div class="field">
+            <label class="field-label" for="hero-owned">持有状态 <small>未持有：图标与名称全局变灰</small></label>
+            <select class="select" id="hero-owned" name="owned">
+              <option value="true"${heroOwnedNow ? ' selected' : ''}>已持有</option>
+              <option value="false"${heroOwnedNow ? '' : ' selected'}>未持有</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="hero-strength-mode">排行模式 <small>切换后显示该模式的档位</small></label>
+            <select class="select" id="hero-strength-mode" name="strengthMode" data-rank-mode-select>
+              ${RANK_MODES.map((mode) => `<option value="${mode.key}"${strengthMode === mode.key ? ' selected' : ''}>${esc(mode.label)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="hero-strength-tier">强度档位 <small>对应「角色排行」，保存时同步到所选模式</small></label>
+            <select class="select" id="hero-strength-tier" name="strengthTier" data-strength-tier data-rank-map="${esc(JSON.stringify(rankMap))}">
+              <option value="">未分档</option>
+              ${RANK_TIERS.map((tier) => `<option value="${tier.key}"${strengthTier === tier.key ? ' selected' : ''}>${esc(tier.label)} · ${esc(tier.name)}</option>`).join('')}
+            </select>
+          </div>
         </div>
+      </div>
+      <div class="form-section">
+        <h3 class="form-section-title">基础信息</h3>
+        ${heroBaseFormFields(hero)}
       </div>
       <div class="form-section">
         <h3 class="form-section-title">版本与状态</h3>
@@ -2651,9 +2655,9 @@
       </div>
       <div class="form-section">
         <h3 class="form-section-title">配合英雄</h3>
-        <p class="field-hint">记录能与本英雄搭配出场的英雄与配合方式（例如谁先手破甲、谁来补输出或保护）；配合关系是双向的，保存后对方英雄的「配合英雄」与配合方式会自动同步，并用于对策图谱的「可搭配」关系与 BP 推荐。</p>
+        <p class="field-hint">记录能与本英雄搭配出场的英雄与配合方式（例如谁先手破甲、谁来补输出或保护）；每个英雄的可搭配英雄互相独立，保存后只写入本英雄资料，不会改动对方英雄的「配合英雄」；用于对策图谱的「可搭配」关系与 BP 推荐。</p>
         <div class="relation-grid one">
-          ${heroRelationPicker('synergyHeroIds', hero, { label: '配合英雄（可搭配）', hint: '勾选能与本英雄协同出场的英雄，并填写配合方式。' })}
+          ${heroRelationPicker('synergyHeroIds', hero, { label: '配合英雄（可搭配）', hint: '勾选能与本英雄协同出场的英雄，并填写配合方式（只保存于本英雄，不影响对方的配合英雄列表）。' })}
         </div>
       </div>
       <div class="form-section">
@@ -2710,11 +2714,9 @@
     };
   }
 
-  function readHeroForm(form) {
+  // 读取「基础信息」字段（属性 / 职业 / 基础数值与刻印），完整表单与独立编辑弹窗共用。
+  function readHeroBaseFields(form) {
     const data = new FormData(form);
-    const tags = Array.from(form.querySelectorAll('input[name="mechanicTags"]:checked')).map((input) => input.value);
-    tags.push(...splitList(data.get('customTags')));
-    const relations = readHeroRelations(form);
     const readChoice = (field) => {
       const select = form.querySelector(`[data-hero-custom-select="${field}"]`);
       if (select && select.value === HERO_CUSTOM_OPTION) {
@@ -2723,28 +2725,9 @@
       }
       return clean(data.get(field));
     };
-    const artifacts = Array.from(form.querySelectorAll('[data-hero-artifact-row]')).map((row) => {
-      const id = clean(row.querySelector('[name="artifactId"]')?.value);
-      const name = clean(row.querySelector('[name="artifactName"]')?.value);
-      const reason = clean(row.querySelector('[name="artifactReason"]')?.value);
-      return { id: id || newId('hero_artifact'), name, reason };
-    }).filter((item) => item.name || item.reason);
-    const skills = Array.from(form.querySelectorAll('[data-hero-skill-row]')).map((row) => {
-      const id = clean(row.querySelector('[name="skillId"]')?.value);
-      const name = clean(row.querySelector('[name="skillName"]')?.value);
-      const info = clean(row.querySelector('[name="skillInfo"]')?.value);
-      const soulBurn = clean(row.querySelector('[name="skillSoulBurn"]')?.value);
-      const transform = clean(row.querySelector('[name="skillTransform"]')?.value);
-      const priority = clean(row.querySelector('[name="skillPriority"]')?.value);
-      return { id: id || newId('hero_skill'), name, info, soulBurn, transform, priority };
-    }).filter((item) => item.name || item.info || item.soulBurn || item.transform || item.priority);
     return {
-      nickname: clean(data.get('nickname')),
-      name: clean(data.get('name')),
       element: readChoice('element'),
       className: readChoice('className'),
-      acquisition: clean(data.get('acquisition')),
-      owned: normalizeHeroOwned(data.get('owned')),
       baseInfo: {
         star: normalizeHeroStar(data.get('baseStar')),
         constellation: clean(data.get('constellation')),
@@ -2759,9 +2742,45 @@
         imprintSss: clean(data.get('imprintSss')),
         imprintConcentration: clean(data.get('imprintConcentration')),
         exclusiveEquipment: clean(data.get('exclusiveEquipment'))
-      },
-      artifacts,
-      skills,
+      }
+    };
+  }
+
+  function readHeroArtifacts(form) {
+    return Array.from(form.querySelectorAll('[data-hero-artifact-row]')).map((row) => {
+      const id = clean(row.querySelector('[name="artifactId"]')?.value);
+      const name = clean(row.querySelector('[name="artifactName"]')?.value);
+      const reason = clean(row.querySelector('[name="artifactReason"]')?.value);
+      return { id: id || newId('hero_artifact'), name, reason };
+    }).filter((item) => item.name || item.reason);
+  }
+
+  function readHeroSkills(form) {
+    return Array.from(form.querySelectorAll('[data-hero-skill-row]')).map((row) => {
+      const id = clean(row.querySelector('[name="skillId"]')?.value);
+      const name = clean(row.querySelector('[name="skillName"]')?.value);
+      const info = clean(row.querySelector('[name="skillInfo"]')?.value);
+      const soulBurn = clean(row.querySelector('[name="skillSoulBurn"]')?.value);
+      const transform = clean(row.querySelector('[name="skillTransform"]')?.value);
+      const priority = clean(row.querySelector('[name="skillPriority"]')?.value);
+      return { id: id || newId('hero_skill'), name, info, soulBurn, transform, priority };
+    }).filter((item) => item.name || item.info || item.soulBurn || item.transform || item.priority);
+  }
+
+  function readHeroForm(form) {
+    const data = new FormData(form);
+    const tags = Array.from(form.querySelectorAll('input[name="mechanicTags"]:checked')).map((input) => input.value);
+    tags.push(...splitList(data.get('customTags')));
+    const relations = readHeroRelations(form);
+    const baseFields = readHeroBaseFields(form);
+    return {
+      nickname: clean(data.get('nickname')),
+      name: clean(data.get('name')),
+      ...baseFields,
+      acquisition: clean(data.get('acquisition')),
+      owned: normalizeHeroOwned(data.get('owned')),
+      artifacts: readHeroArtifacts(form),
+      skills: readHeroSkills(form),
       mechanicTags: uniq(tags),
       ...relations,
       notes: text(data.get('notes')),
@@ -2906,7 +2925,10 @@
       <div class="section-head">
         <div>
           <h2 class="section-title">基础信息</h2>
-          <p class="section-desc">基础数值与刻印来自你的记录；可在「编辑资料」中修改，或通过进阶资料 Word 模板更新。</p>
+          <p class="section-desc">基础数值与刻印来自你的记录；点击「编辑基础信息」只修改这一栏，也可以点击「编辑资料」统一修改全部资料。</p>
+        </div>
+        <div class="section-actions">
+          <button class="btn btn-secondary btn-sm" type="button" data-action="edit-hero-base" data-hero-id="${esc(hero.id)}">${icon('edit', 14)}编辑基础信息</button>
         </div>
       </div>
       <div class="hero-base-grid">${identityCells.map(cell).join('')}</div>
@@ -2920,11 +2942,14 @@
 
   function heroArtifactSection(hero) {
     const artifacts = Array.isArray(hero.artifacts) ? hero.artifacts : [];
-    return `<section class="section card panel">
+    return `<section class="section card panel hero-artifact-panel">
       <div class="section-head">
         <div>
           <h2 class="section-title">神器推荐</h2>
-          <p class="section-desc">记录常用神器与适用场景，方便配装时快速回看。</p>
+          <p class="section-desc">记录常用神器与适用场景，方便配装时快速回看；可单独编辑这一栏。</p>
+        </div>
+        <div class="section-actions">
+          <button class="btn btn-secondary btn-sm" type="button" data-action="edit-hero-artifacts" data-hero-id="${esc(hero.id)}">${icon('edit', 14)}编辑神器推荐</button>
         </div>
       </div>
       ${artifacts.length
@@ -2941,11 +2966,14 @@
     const skillBlock = (label, value) => value
       ? `<div class="hero-skill-block"><span class="info-key">${esc(label)}</span><p>${esc(value)}</p></div>`
       : '';
-    return `<section class="section card panel">
+    return `<section class="section card panel hero-skill-panel">
       <div class="section-head">
         <div>
           <h2 class="section-title">技能说明</h2>
-          <p class="section-desc">记录技能效果、烧魂、变身后技能变化与加点顺序。</p>
+          <p class="section-desc">记录技能效果、烧魂、变身后技能变化与加点顺序；可单独编辑这一栏。</p>
+        </div>
+        <div class="section-actions">
+          <button class="btn btn-secondary btn-sm" type="button" data-action="edit-hero-skills" data-hero-id="${esc(hero.id)}">${icon('edit', 14)}编辑技能说明</button>
         </div>
       </div>
       ${skills.length
@@ -2980,16 +3008,20 @@
 
   const RELATION_ATLAS_MAX_NODES = 5;
 
-  // 三类图谱关系的统一元数据：对策 / 被对策 / 可搭配（配合英雄）。
+  // 三类图谱关系统一配置：对策 / 被对策为双向同步（mirror: true）；
+  // 可搭配（配合英雄）每个英雄互相独立（mirror: false），保存时只写入本英雄的 synergyHeroIds / synergyNotes。
   const ATLAS_SIDES = {
     counter: {
       label: '对策英雄',
+      mirror: true,
       idsKey: 'counterHeroIds',
       mirrorIdsKey: 'counteredByHeroIds',
       reasonField: 'counterReasons',
       mirrorReasonField: 'counteredByReasons',
       reasonPlaceholder: '填写针对对方的原因（可选）',
+      saveTail: '图谱与对方英雄资料已同步',
       addDesc: '本英雄能针对的英雄；已添加的英雄会预先勾选，取消勾选即可移除，保存后对方的「被对策」会自动同步。',
+      tip: '已添加的英雄排在前面并预先勾选；取消勾选后保存即可移除，同时会清理对方的对应关系与原因。',
       icon: 'swords',
       listTitle: '对策英雄列表',
       emptyTitle: '还没有可针对的英雄',
@@ -2999,12 +3031,15 @@
     },
     countered: {
       label: '被对策英雄',
+      mirror: true,
       idsKey: 'counteredByHeroIds',
       mirrorIdsKey: 'counterHeroIds',
       reasonField: 'counteredByReasons',
       mirrorReasonField: 'counterReasons',
       reasonPlaceholder: '填写被对方针对的原因（可选）',
+      saveTail: '图谱与对方英雄资料已同步',
       addDesc: '能针对本英雄的英雄；已添加的英雄会预先勾选，取消勾选即可移除，保存后会自动写入对方的「对策」。',
+      tip: '已添加的英雄排在前面并预先勾选；取消勾选后保存即可移除，同时会清理对方的对应关系与原因。',
       icon: 'shield',
       listTitle: '被对策英雄列表',
       emptyTitle: '还没有被针对的记录',
@@ -3014,12 +3049,15 @@
     },
     synergy: {
       label: '可搭配英雄',
+      mirror: false,
       idsKey: 'synergyHeroIds',
-      mirrorIdsKey: 'synergyHeroIds',
+      mirrorIdsKey: null,
       reasonField: 'synergyNotes',
-      mirrorReasonField: 'synergyNotes',
+      mirrorReasonField: null,
       reasonPlaceholder: '填写配合方式（可选）',
-      addDesc: '能与本英雄搭配出场的英雄；已添加的英雄会预先勾选，取消勾选即可移除，配合关系与配合方式双向同步。',
+      saveTail: '图谱已更新（可搭配英雄仅保存在本英雄，不会写入对方）',
+      addDesc: '能与本英雄搭配出场的英雄；已添加的英雄会预先勾选，取消勾选即可移除。每个英雄的可搭配英雄互相独立，保存后只写入本英雄资料。',
+      tip: '已添加的英雄排在前面并预先勾选；取消勾选后保存即可从本英雄移除。每个英雄的可搭配英雄互相独立，不会写入对方的可搭配列表。',
       icon: 'users',
       listTitle: '可搭配英雄列表',
       emptyTitle: '还没有可搭配的英雄',
@@ -3092,19 +3130,22 @@
 
   function relationAtlasCenterNode(hero, mutualCount, synergyCount) {
     const formal = heroFormalName(hero);
+    const title = heroTitle(hero);
+    const centerHref = `#/relations/${encodeURIComponent(hero.id)}`;
+    const detailHref = heroHref(hero.id);
     return `<div class="atlas-center-card${heroUnownedClass(hero)}" data-atlas-node="center" data-hero-id="${esc(hero.id)}">
       <span class="atlas-center-ring" aria-hidden="true"></span>
       <span class="atlas-center-kicker">${icon('target', 12)} 图谱中心</span>
-      ${heroThumb(hero, 'xl')}
-      <strong class="atlas-center-name">${esc(heroTitle(hero))}</strong>
-      ${formal ? `<span class="atlas-center-formal">${esc(hero.name)}</span>` : ''}
+      <a class="atlas-center-avatar" href="${centerHref}" data-atlas-center-avatar title="点击头像将「${esc(title)}」设为图谱中心" aria-label="将「${esc(title)}」设为图谱中心">${heroThumb(hero, 'xl')}</a>
+      <a class="atlas-center-name" href="${detailHref}" data-atlas-center-name title="点击昵称查看「${esc(title)}」的英雄资料">${esc(title)}</a>
+      ${formal ? `<a class="atlas-center-formal" href="${detailHref}" data-atlas-center-formal title="点击英雄全名查看「${esc(title)}」的英雄资料">${esc(hero.name)}</a>` : ''}
       <span class="atlas-center-tags">
         ${hero.element ? elementChip(hero.element) : ''}
         ${hero.className ? `<span class="chip chip-neutral">${esc(hero.className)}</span>` : ''}
         ${mutualCount ? `<span class="chip chip-purple" title="互为对策：双方都能针对彼此">${icon('refresh', 11)} 互策 ${mutualCount}</span>` : ''}
         ${synergyCount ? `<span class="chip chip-green" title="能与本英雄搭配出场的英雄">${icon('users', 11)} 可搭配 ${synergyCount}</span>` : ''}
       </span>
-      <span class="atlas-center-hint">点击周围英雄可设为新中心</span>
+      <span class="atlas-center-hint">点击头像设为图谱中心 · 点击昵称或全名查看英雄资料</span>
     </div>`;
   }
 
@@ -3262,7 +3303,7 @@
               <div>
                 <div class="atlas-graph-eyebrow">当前中心英雄</div>
                 <h2 class="atlas-graph-title">${heroName} 的对策关系</h2>
-                <p class="section-desc">箭头方向表示「谁针对谁」：中心 → 对策英雄，表示本英雄可针对对方；被对策英雄 → 中心，表示对方能针对本英雄。绿色双向连线表示「可搭配」：双方能配合出场，配合方式来自英雄资料的「配合英雄」字段。</p>
+                <p class="section-desc">箭头方向表示「谁针对谁」：中心 → 对策英雄，表示本英雄可针对对方；被对策英雄 → 中心，表示对方能针对本英雄。绿色连线表示本英雄的「可搭配」搭档（配合方式来自本英雄资料的「配合英雄」字段）；每个英雄的可搭配名单互相独立。</p>
               </div>
               <div class="section-actions">
                 <a class="btn btn-ghost btn-sm" href="${heroHref(hero.id)}">${icon('helmet', 14)}英雄资料</a>
@@ -3272,7 +3313,7 @@
             <div class="atlas-legend">
               <span class="atlas-legend-item is-counter"><i></i>${icon('swords', 12)} 对策：本英雄可针对</span>
               <span class="atlas-legend-item is-countered"><i></i>${icon('shield', 12)} 被对策：能针对本英雄</span>
-              <span class="atlas-legend-item is-synergy"><i></i>${icon('users', 12)} 可搭配：能配合出场（双向）</span>
+              <span class="atlas-legend-item is-synergy"><i></i>${icon('users', 12)} 可搭配：本英雄能配合出场</span>
               <span class="atlas-legend-hint">${icon('info', 12)} 点击周围英雄，可将其设为新中心</span>
             </div>
             <div class="relation-graph" data-relation-graph role="group" aria-label="${heroName} 的对策关系图">
@@ -3291,7 +3332,7 @@
                 ${synergyNodes}
               </div>
             </div>
-            <p class="atlas-graph-foot">${icon('info', 13)}<span>关系、原因与配合方式直接读取英雄资料中的「对策 / 被对策」与「配合英雄」字段；点击「编辑对策关系」可同时修改这三类关系，两端英雄资料与图谱会同步更新，也支持撤回 / 恢复。每列右上角的「添加」按钮可直接添加该列英雄（支持按属性 / 职业筛选）。「对策 / 被对策」超过 ${RELATION_ATLAS_MAX_NODES} 位时，图中先展示前 ${RELATION_ATLAS_MAX_NODES} 位，按住该列列表上下拖动（或滚动滚轮 / 触屏滑动）即可查看其余英雄；「可搭配」英雄横向排列，超过 ${RELATION_ATLAS_MAX_NODES} 位时每屏展示 ${RELATION_ATLAS_MAX_NODES} 位，按住列表左右拖动（或滚轮 / 触屏横滑）查看全部。完整名单始终见「关系明细」。</span></p>
+            <p class="atlas-graph-foot">${icon('info', 13)}<span>关系、原因与配合方式直接读取英雄资料中的「对策 / 被对策」与「配合英雄」字段；点击「编辑对策关系」可同时修改这三类关系，其中对策 / 被对策会同步到对方英雄资料，「可搭配」只属于本英雄、互相独立；也支持撤回 / 恢复。点击中心英雄的头像可将该英雄设为图谱中心，点击昵称或英雄全名可进入该英雄资料页。每列右上角的「添加」按钮可直接添加该列英雄（支持按属性 / 职业筛选）。「对策 / 被对策」超过 ${RELATION_ATLAS_MAX_NODES} 位时，图中先展示前 ${RELATION_ATLAS_MAX_NODES} 位，按住该列列表上下拖动（或滚动滚轮 / 触屏滑动）即可查看其余英雄；「可搭配」英雄横向排列，超过 ${RELATION_ATLAS_MAX_NODES} 位时每屏展示 ${RELATION_ATLAS_MAX_NODES} 位，按住列表左右拖动（或滚轮 / 触屏横滑）查看全部。完整名单始终见「关系明细」。</span></p>
           </section>
 
           <section class="card panel atlas-detail-card">
@@ -3429,7 +3470,7 @@
         </div>
         <div class="atlas-add-list" data-atlas-pick-list>${rows}</div>
         <p class="field-hint atlas-add-noresult" data-atlas-pick-noresult hidden>没有匹配的英雄，换个关键词或筛选条件试试。</p>
-        <p class="field-hint atlas-add-tip">${icon('info', 12)} 已添加的英雄排在前面并预先勾选；取消勾选后保存即可移除，同时会清理对方的对应关系与原因 / 配合方式。</p>`
+        <p class="field-hint atlas-add-tip">${icon('info', 12)} ${esc(meta.tip)}</p>`
       : `<p class="atlas-detail-empty">英雄库中只有本英雄，暂时没有其它英雄可以添加或管理。可以先用「新建英雄」添加更多英雄。</p>`;
     openModal(`<div class="modal-head">
         <div class="modal-head-copy">
@@ -3545,7 +3586,8 @@
     filterAtlasPickRows(searchEl || elementEl || scope);
   }
 
-  // 保存「添加 / 管理」弹窗：勾选新增、取消勾选移除、修改原因 / 配合方式，全部双向同步到对方英雄。
+  // 保存「添加 / 管理」弹窗：勾选新增、取消勾选移除、修改原因 / 配合方式。
+  // 对策 / 被对策会同步到对方英雄；可搭配（配合英雄）互相独立，只写入当前英雄。
   function saveAtlasAddRelationFromForm(form) {
     clearFormError(form);
     const heroId = form.dataset.heroId;
@@ -3557,6 +3599,7 @@
       showToast('英雄不存在，可能已被删除。', 'error');
       return;
     }
+    const mirrors = meta.mirror !== false;
     const linkedBefore = new Set(Array.isArray(hero[meta.idsKey]) ? hero[meta.idsKey] : []);
     const candidates = [];
     const selected = new Map();
@@ -3588,25 +3631,31 @@
     let reasonChanged = 0;
     const modeLabel = side === 'synergy' ? '配合方式' : '原因';
     for (const id of candidates) {
-      const other = findHero(id);
-      if (!other || other.id === hero.id) continue;
+      const other = mirrors ? findHero(id) : null;
+      if (mirrors && (!other || other.id === hero.id)) continue;
+      if (mirrors) {
+        if (!Array.isArray(other[meta.mirrorIdsKey])) other[meta.mirrorIdsKey] = [];
+        if (!other[meta.mirrorReasonField]) other[meta.mirrorReasonField] = {};
+      }
       const wasLinked = linkedBefore.has(id);
       const nowChecked = selected.has(id);
-      if (!Array.isArray(other[meta.mirrorIdsKey])) other[meta.mirrorIdsKey] = [];
-      if (!other[meta.mirrorReasonField]) other[meta.mirrorReasonField] = {};
       if (nowChecked && !wasLinked) {
         if (!hero[meta.idsKey].includes(id)) {
           hero[meta.idsKey].push(id);
           added += 1;
         }
-        if (!other[meta.mirrorIdsKey].includes(hero.id)) other[meta.mirrorIdsKey].push(hero.id);
-        other.updatedAt = isoNow();
+        if (mirrors) {
+          if (!other[meta.mirrorIdsKey].includes(hero.id)) other[meta.mirrorIdsKey].push(hero.id);
+          other.updatedAt = isoNow();
+        }
       } else if (!nowChecked && wasLinked) {
         hero[meta.idsKey] = hero[meta.idsKey].filter((item) => item !== id);
-        other[meta.mirrorIdsKey] = other[meta.mirrorIdsKey].filter((item) => item !== hero.id);
         delete hero[meta.reasonField][id];
-        delete other[meta.mirrorReasonField][hero.id];
-        other.updatedAt = isoNow();
+        if (mirrors) {
+          other[meta.mirrorIdsKey] = other[meta.mirrorIdsKey].filter((item) => item !== hero.id);
+          delete other[meta.mirrorReasonField][hero.id];
+          other.updatedAt = isoNow();
+        }
         removed += 1;
       }
       if (!nowChecked) continue;
@@ -3615,12 +3664,12 @@
       if (nextReason === beforeReason) continue;
       if (nextReason) {
         hero[meta.reasonField][id] = nextReason;
-        other[meta.mirrorReasonField][hero.id] = nextReason;
+        if (mirrors) other[meta.mirrorReasonField][hero.id] = nextReason;
       } else {
         delete hero[meta.reasonField][id];
-        delete other[meta.mirrorReasonField][hero.id];
+        if (mirrors) delete other[meta.mirrorReasonField][hero.id];
       }
-      other.updatedAt = isoNow();
+      if (mirrors) other.updatedAt = isoNow();
       reasonChanged += 1;
     }
     if (!added && !removed && !reasonChanged) {
@@ -3646,7 +3695,7 @@
     if (added) summary.push(`新增 ${added} 位`);
     if (removed) summary.push(`移除 ${removed} 位`);
     if (reasonChanged) summary.push(`更新 ${reasonChanged} 条${modeLabel}`);
-    showToast(`已保存${meta.label}：${summary.join('、')}，图谱与对方英雄资料已同步。`, 'success', 3400);
+    showToast(`已保存${meta.label}：${summary.join('、')}，${meta.saveTail}。`, 'success', 3400);
   }
 
   function syncAtlasHeroListScroll() {
@@ -4100,7 +4149,7 @@
         <div class="section-head">
           <div>
             <h2 class="section-title">对策 / 被对策</h2>
-            <p class="section-desc">英雄之间的针对关系。点击英雄可直接跳转；「查看关系图」会把本英雄作为中心展示对策图谱；点「编辑关系」只修改关系栏位，另一侧会自动同步。</p>
+            <p class="section-desc">英雄之间的针对关系。点击英雄可直接跳转；「查看关系图」会把本英雄作为中心展示对策图谱；点「编辑关系」只修改关系栏位（对策 / 被对策会同步到对方，可搭配各自独立）。</p>
           </div>
           <div class="section-actions">
             <a class="btn btn-soft btn-sm" href="#/relations/${encodeURIComponent(hero.id)}">${icon('graph', 14)}查看关系图</a>
@@ -4123,7 +4172,7 @@
         <div class="section-head">
           <div>
             <h2 class="section-title">${icon('users', 15)} 配合英雄 <span class="count">${(hero.synergyHeroIds || []).length}</span></h2>
-            <p class="section-desc">能与本英雄搭配出场的英雄与配合方式；配合关系双向同步，也会显示在对策图谱的「可搭配」关系与 BP 推荐里。</p>
+            <p class="section-desc">能与本英雄搭配出场的英雄与配合方式；每个英雄的可搭配英雄互相独立（不会写入对方的配合英雄列表），也会显示在对策图谱的「可搭配」关系与 BP 推荐里。</p>
           </div>
           <div class="section-actions">
             <a class="btn btn-soft btn-sm" href="#/relations/${encodeURIComponent(hero.id)}">${icon('graph', 14)}查看关系图</a>
@@ -4388,6 +4437,109 @@
       </form>`, { className: 'modal-lg', staticBackdrop: true });
   }
 
+  // 详情页三个区块的独立编辑弹窗：每张表单只包含对应区块的字段，保存时也只写入该字段。
+  function openHeroBaseEditModal(heroId) {
+    const hero = findHero(heroId);
+    if (!hero) {
+      showToast('英雄不存在，可能已被删除。', 'error');
+      return;
+    }
+    openModal(`<div class="modal-head">
+        <div class="modal-head-copy">
+          <h2 class="modal-title">编辑基础信息</h2>
+          <p class="modal-subtitle">${esc(heroTitle(hero))} · 只修改基础信息，不会改动神器推荐、技能说明、关系与其它资料</p>
+        </div>
+        <button class="modal-close" type="button" data-action="modal-cancel" aria-label="关闭">${icon('x', 18)}</button>
+      </div>
+      <form data-form="hero-base" data-hero-id="${esc(hero.id)}" novalidate>
+        <div class="modal-body">
+          <div class="form-error" data-form-error role="alert"></div>
+          <div class="form-stack">
+            <div class="form-section">
+              <h3 class="form-section-title">基础信息</h3>
+              ${heroBaseFormFields(hero)}
+            </div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-ghost" type="button" data-action="modal-cancel">取消</button>
+          <button class="btn btn-primary" type="submit" data-save-button>${icon('save', 16)}确定保存</button>
+        </div>
+      </form>`, { className: 'modal-lg', staticBackdrop: true });
+  }
+
+  function openHeroArtifactsEditModal(heroId) {
+    const hero = findHero(heroId);
+    if (!hero) {
+      showToast('英雄不存在，可能已被删除。', 'error');
+      return;
+    }
+    openModal(`<div class="modal-head">
+        <div class="modal-head-copy">
+          <h2 class="modal-title">编辑神器推荐</h2>
+          <p class="modal-subtitle">${esc(heroTitle(hero))} · 只修改神器推荐，不会改动基础信息、技能说明、关系与其它资料</p>
+        </div>
+        <button class="modal-close" type="button" data-action="modal-cancel" aria-label="关闭">${icon('x', 18)}</button>
+      </div>
+      <form data-form="hero-artifacts" data-hero-id="${esc(hero.id)}" novalidate>
+        <div class="modal-body">
+          <div class="form-error" data-form-error role="alert"></div>
+          <div class="form-stack">
+            <div class="form-section">
+              <div class="section-heading-row">
+                <div>
+                  <h3 class="form-section-title">神器推荐</h3>
+                  <p class="field-hint">记录常用神器与适用场景；可添加多条，也可以只填写名称。留空的行不会保存。</p>
+                </div>
+                <button class="btn btn-ghost btn-sm" type="button" data-action="add-hero-artifact">${icon('plus', 14)}添加神器</button>
+              </div>
+              <div class="hero-profile-edit-list" data-hero-artifact-list>${heroFormArtifactRows(hero)}</div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-ghost" type="button" data-action="modal-cancel">取消</button>
+          <button class="btn btn-primary" type="submit" data-save-button>${icon('save', 16)}确定保存</button>
+        </div>
+      </form>`, { className: 'modal-lg', staticBackdrop: true });
+  }
+
+  function openHeroSkillsEditModal(heroId) {
+    const hero = findHero(heroId);
+    if (!hero) {
+      showToast('英雄不存在，可能已被删除。', 'error');
+      return;
+    }
+    openModal(`<div class="modal-head">
+        <div class="modal-head-copy">
+          <h2 class="modal-title">编辑技能说明</h2>
+          <p class="modal-subtitle">${esc(heroTitle(hero))} · 只修改技能说明，不会改动基础信息、神器推荐、关系与其它资料</p>
+        </div>
+        <button class="modal-close" type="button" data-action="modal-cancel" aria-label="关闭">${icon('x', 18)}</button>
+      </div>
+      <form data-form="hero-skills" data-hero-id="${esc(hero.id)}" novalidate>
+        <div class="modal-body">
+          <div class="form-error" data-form-error role="alert"></div>
+          <div class="form-stack">
+            <div class="form-section">
+              <div class="section-heading-row">
+                <div>
+                  <h3 class="form-section-title">技能说明</h3>
+                  <p class="field-hint">每个技能一张卡片，记录技能基本信息、烧魂、变身后变化与加点优先级；留空的卡片不会保存。</p>
+                </div>
+                <button class="btn btn-ghost btn-sm" type="button" data-action="add-hero-skill">${icon('plus', 14)}添加技能</button>
+              </div>
+              <div class="hero-profile-skill-list" data-hero-skill-list>${heroFormSkillCards(hero)}</div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn btn-ghost" type="button" data-action="modal-cancel">取消</button>
+          <button class="btn btn-primary" type="submit" data-save-button>${icon('save', 16)}确定保存</button>
+        </div>
+      </form>`, { className: 'modal-lg', staticBackdrop: true });
+  }
+
   // 详情页 / 图谱里的「编辑关系」只打开关系选择器（对策 / 被对策 / 配合英雄），不暴露其它英雄资料字段。
   function openHeroRelationEditModal(heroId) {
     const hero = findHero(heroId);
@@ -4416,9 +4568,9 @@
             </div>
             <div class="form-section">
               <h3 class="form-section-title">配合英雄</h3>
-              <p class="field-hint">记录能与本英雄搭配出场的英雄与配合方式；配合关系是双向的，保存后对方英雄的「配合英雄」与配合方式会自动同步。</p>
+              <p class="field-hint">记录能与本英雄搭配出场的英雄与配合方式；每个英雄的可搭配英雄互相独立，保存后只写入本英雄资料，不会改动对方英雄的配合英雄列表。</p>
               <div class="relation-grid one">
-                ${heroRelationPicker('synergyHeroIds', hero, { label: '配合英雄（可搭配）', hint: '勾选能与本英雄协同出场的英雄，并填写配合方式。' })}
+                ${heroRelationPicker('synergyHeroIds', hero, { label: '配合英雄（可搭配）', hint: '勾选能与本英雄协同出场的英雄，并填写配合方式（只保存于本英雄，不影响对方的配合英雄列表）。' })}
               </div>
             </div>
           </div>
@@ -4458,7 +4610,7 @@
     }
     closeModal();
     refreshPage({ preserveScroll: true, chrome: true });
-    showToast('关系已保存，对方英雄资料与图谱已自动同步。', 'success');
+    showToast('关系已保存，图谱已更新；对策 / 被对策已同步到对方英雄资料。', 'success');
   }
 
   function heroTierLiveSetHtml(entry) {
@@ -4926,6 +5078,77 @@
     closeModal();
     refreshPage({ preserveScroll: true, chrome: true });
     showToast('英雄资料已保存。', 'success');
+  }
+
+  // 独立区块保存：只写入对应字段，不改动其它资料、关系与排行。
+  function saveHeroBaseFromForm(form) {
+    clearFormError(form);
+    const heroId = form.dataset.heroId;
+    const hero = findHero(heroId);
+    if (!hero) {
+      closeModal();
+      showToast('英雄不存在，可能已被删除。', 'error');
+      return;
+    }
+    const customError = heroCustomFieldError(form);
+    if (customError) {
+      setFormError(form, customError.message, customError.input);
+      return;
+    }
+    const fields = readHeroBaseFields(form);
+    const previousHeroes = deepClone(state.heroes);
+    Object.assign(hero, fields, { updatedAt: isoNow() });
+    if (!persistState()) {
+      state.heroes = previousHeroes;
+      return;
+    }
+    closeModal();
+    refreshPage({ preserveScroll: true, chrome: true });
+    showToast('基础信息已保存。', 'success');
+  }
+
+  function saveHeroArtifactsFromForm(form) {
+    clearFormError(form);
+    const heroId = form.dataset.heroId;
+    const hero = findHero(heroId);
+    if (!hero) {
+      closeModal();
+      showToast('英雄不存在，可能已被删除。', 'error');
+      return;
+    }
+    const artifacts = readHeroArtifacts(form);
+    const previousHeroes = deepClone(state.heroes);
+    hero.artifacts = artifacts;
+    hero.updatedAt = isoNow();
+    if (!persistState()) {
+      state.heroes = previousHeroes;
+      return;
+    }
+    closeModal();
+    refreshPage({ preserveScroll: true, chrome: true });
+    showToast(artifacts.length ? `神器推荐已保存（${artifacts.length} 条）。` : '神器推荐已清空。', 'success');
+  }
+
+  function saveHeroSkillsFromForm(form) {
+    clearFormError(form);
+    const heroId = form.dataset.heroId;
+    const hero = findHero(heroId);
+    if (!hero) {
+      closeModal();
+      showToast('英雄不存在，可能已被删除。', 'error');
+      return;
+    }
+    const skills = readHeroSkills(form);
+    const previousHeroes = deepClone(state.heroes);
+    hero.skills = skills;
+    hero.updatedAt = isoNow();
+    if (!persistState()) {
+      state.heroes = previousHeroes;
+      return;
+    }
+    closeModal();
+    refreshPage({ preserveScroll: true, chrome: true });
+    showToast(skills.length ? `技能说明已保存（${skills.length} 个技能）。` : '技能说明已清空。', 'success');
   }
 
   /* ------------------------------------------------------------------------
@@ -8305,7 +8528,7 @@
               </label>
             </div>
           </div>
-          <p class="field-hint">点击导入后先写入文本，再写入本机图片库；任何一步失败都会保留导入前的数据。属性、职业可填写自定义文字；「对策 / 被对策 / 配合英雄」字段可写「英雄名：原因 / 配合方式」，配合英雄会同时同步到对方。</p>
+          <p class="field-hint">点击导入后先写入文本，再写入本机图片库；任何一步失败都会保留导入前的数据。属性、职业可填写自定义文字；「对策 / 被对策 / 配合英雄」字段可写「英雄名：原因 / 配合方式」，配合英雄只写入对应英雄自己的资料（每个英雄的可搭配英雄互相独立）。</p>
         </div>
       </div>
       <div class="modal-foot">
@@ -9378,14 +9601,14 @@
     return (heroes || []).filter((hero) => lower(clean(hero.nickname)) === key || lower(clean(hero.name)) === key);
   }
 
-  // 把文档中解析出的对策 / 被对策 / 配合英雄引用写入目标英雄，并同步到对端。
+  // 把文档中解析出的对策 / 被对策 / 配合英雄引用写入目标英雄。
+  // 对策 / 被对策会同步到对端；配合英雄（可搭配）互相独立，只写入文档中描述的这位英雄。
   function applyDocxHeroRelations(target, card, heroes, addWarning) {
     if (!target) return;
     const groups = [
-      { refs: card.counterRefs || [], idsKey: 'counterHeroIds', reasonsKey: 'counterReasons', mirrorIds: 'counteredByHeroIds', mirrorReasons: 'counteredByReasons', label: '对策' },
-      { refs: card.counteredByRefs || [], idsKey: 'counteredByHeroIds', reasonsKey: 'counteredByReasons', mirrorIds: 'counterHeroIds', mirrorReasons: 'counterReasons', label: '被对策' },
-      // 配合关系是双向的：两端都写入 synergyHeroIds / synergyNotes（对方 id 为键的配合方式）。
-      { refs: card.synergyRefs || [], idsKey: 'synergyHeroIds', reasonsKey: 'synergyNotes', mirrorIds: 'synergyHeroIds', mirrorReasons: 'synergyNotes', label: '配合英雄' }
+      { refs: card.counterRefs || [], idsKey: 'counterHeroIds', reasonsKey: 'counterReasons', mirrorIds: 'counteredByHeroIds', mirrorReasons: 'counteredByReasons', mirror: true, label: '对策' },
+      { refs: card.counteredByRefs || [], idsKey: 'counteredByHeroIds', reasonsKey: 'counteredByReasons', mirrorIds: 'counterHeroIds', mirrorReasons: 'counterReasons', mirror: true, label: '被对策' },
+      { refs: card.synergyRefs || [], idsKey: 'synergyHeroIds', reasonsKey: 'synergyNotes', mirrorIds: null, mirrorReasons: null, mirror: false, label: '配合英雄' }
     ];
     for (const group of groups) {
       for (const ref of group.refs) {
@@ -9400,12 +9623,14 @@
           continue;
         }
         target[group.idsKey] = uniq([...(target[group.idsKey] || []), other.id]);
-        other[group.mirrorIds] = uniq([...(other[group.mirrorIds] || []), target.id]);
         target[group.reasonsKey] = target[group.reasonsKey] || {};
-        other[group.mirrorReasons] = other[group.mirrorReasons] || {};
+        if (group.mirror) {
+          other[group.mirrorIds] = uniq([...(other[group.mirrorIds] || []), target.id]);
+          other[group.mirrorReasons] = other[group.mirrorReasons] || {};
+        }
         if (ref.reason) {
           target[group.reasonsKey][other.id] = ref.reason;
-          other[group.mirrorReasons][target.id] = ref.reason;
+          if (group.mirror) other[group.mirrorReasons][target.id] = ref.reason;
         }
       }
     }
@@ -10406,7 +10631,7 @@
               </label>
             </div>
           </div>
-          <p class="field-hint">点击导入后先写入文本，再写入本机图片库；任何一步失败都会保留导入前的数据。同时兼容旧的「英雄资料」模板与「英雄进阶资料」模板；「对策 / 被对策 / 配合英雄」字段可写「英雄名：原因 / 配合方式」，配合英雄会同时同步到对方。</p>
+          <p class="field-hint">点击导入后先写入文本，再写入本机图片库；任何一步失败都会保留导入前的数据。同时兼容旧的「英雄资料」模板与「英雄进阶资料」模板；「对策 / 被对策 / 配合英雄」字段可写「英雄名：原因 / 配合方式」，配合英雄只写入对应英雄自己的资料（每个英雄的可搭配英雄互相独立）。</p>
         </div>
       </div>
       <div class="modal-foot">
@@ -10739,7 +10964,7 @@
             <div class="docx-import-copy">
               <div class="data-card-body">一份文档包含每位英雄的完整资料：用「英雄资料 #1」标题配「字段名 | 填写内容」两列表格记录基础字段（含对策、被对策、配合英雄），在「英雄图片资料」标题后插入本地图片（图片下方另起一段写「说明：图片说明」可保存图片说明）；再用「英雄进阶资料 #1」标题配基础信息表格，后接「神器推荐」表格和「技能说明 #1」表格。两类标题使用相同的昵称 / 正式名即可自动合并为同一位英雄。</div>
               <ul class="data-note-list">
-                <li>${icon('circle-check', 15)}<span>基础资料支持 <code>昵称 / 外号</code>、<code>正式名</code>、<code>属性</code>、<code>职业</code>、<code>获取方式</code>、标签、状态、版本、验证日期和备注；<code>对策</code>、<code>被对策</code> 与 <code>配合英雄</code> 字段都可写「英雄名：原因 / 配合方式」，多条用换行或分号分隔，按昵称 / 正式名匹配库中英雄；对策 / 被对策自动双向同步原因，配合英雄同时写入双方资料并双向同步配合方式；进阶资料支持基础星级、星座、基础攻击 / 生命 / 防御 / 速度、暴击率、暴击伤害、效果命中、效果抗性、阵型刻印（SSS）加成、刻印集中加成和专属装备信息。</span></li>
+                <li>${icon('circle-check', 15)}<span>基础资料支持 <code>昵称 / 外号</code>、<code>正式名</code>、<code>属性</code>、<code>职业</code>、<code>获取方式</code>、标签、状态、版本、验证日期和备注；<code>对策</code>、<code>被对策</code> 与 <code>配合英雄</code> 字段都可写「英雄名：原因 / 配合方式」，多条用换行或分号分隔，按昵称 / 正式名匹配库中英雄；对策 / 被对策自动双向同步原因；配合英雄只写入文档中对应英雄自己的资料（每个英雄的可搭配英雄互相独立）；进阶资料支持基础星级、星座、基础攻击 / 生命 / 防御 / 速度、暴击率、暴击伤害、效果命中、效果抗性、阵型刻印（SSS）加成、刻印集中加成和专属装备信息。</span></li>
                 <li>${icon('circle-check', 15)}<span>神器推荐按名称合并，技能说明按技能名称合并；更新模式只覆盖文档里填写的字段，未填写的字段、配装方案、角色排行与其他英雄保持不变。</span></li>
                 <li>${icon('circle-check', 15)}<span>同时兼容旧的「英雄资料」模板和「英雄进阶资料」模板，两种旧文档都能直接选择导入；图片会写入本机 IndexedDB，不会上传到服务器；导入时与英雄已有图片内容相同的重复图片会自动跳过。</span></li>
                 <li>${icon('circle-check', 15)}<span>一次导入英雄全部资料、对策 / 被对策 / 配合英雄关系及原因 / 配合方式，但不包含配装方案、套装或配队；支持 .docx，不支持旧版 .doc。</span></li>
@@ -11036,11 +11261,15 @@
     'atlas-reset-filter': () => resetAtlasHeroFilters(),
     'atlas-add-hero': (element) => openAtlasAddHeroModal(element.dataset.heroId, element.dataset.side),
     'atlas-pick-reset': () => resetAtlasPickFilters(),
+    'relation-reset-filter': (element) => resetRelationFilters(element),
     'set-rank-mode': (element) => navigate(element.dataset.mode === DEFAULT_RANK_MODE ? '#/rankings' : `#/rankings?mode=${encodeURIComponent(element.dataset.mode)}`),
     'edit-rank-tier': (element) => openRankTierEditModal(element.dataset.tier, element.dataset.mode),
     'save-rank-tier': (element) => saveRankTierFromModal(element.dataset.tier, element.dataset.mode),
     'upload-hero-images': (element) => pickFiles({ multiple: true, accept: 'image/*' }, (files) => uploadHeroImages(element.dataset.heroId, files)),
     'edit-hero': (element) => openHeroEditModal(element.dataset.heroId),
+    'edit-hero-base': (element) => openHeroBaseEditModal(element.dataset.heroId),
+    'edit-hero-artifacts': (element) => openHeroArtifactsEditModal(element.dataset.heroId),
+    'edit-hero-skills': (element) => openHeroSkillsEditModal(element.dataset.heroId),
     'toggle-hero-owned': (element) => toggleHeroOwned(element.dataset.heroId),
     'edit-hero-relations': (element) => openHeroRelationEditModal(element.dataset.heroId),
     'add-hero-build': (element) => openHeroTierModal(element.dataset.heroId, '', element.dataset.tier || 'high'),
@@ -11141,6 +11370,9 @@
     if (kind === 'overview-text') saveOverviewTextFromForm(form);
     else if (kind === 'hero-new') saveNewHeroFromForm(form);
     else if (kind === 'hero-edit') saveHeroEditFromForm(form);
+    else if (kind === 'hero-base') saveHeroBaseFromForm(form);
+    else if (kind === 'hero-artifacts') saveHeroArtifactsFromForm(form);
+    else if (kind === 'hero-skills') saveHeroSkillsFromForm(form);
     else if (kind === 'hero-relations') saveHeroRelationsFromForm(form);
     else if (kind === 'atlas-add-relation') saveAtlasAddRelationFromForm(form);
     else if (kind === 'hero-tier-edit') saveHeroTierFromForm(form);
@@ -11210,6 +11442,10 @@
     }
     if (element.matches('[data-atlas-pick-element], [data-atlas-pick-class]')) {
       filterAtlasPickRows(element);
+      return;
+    }
+    if (element.matches('[data-relation-element], [data-relation-class]')) {
+      filterRelationRows(element);
       return;
     }
     if (element.matches('[data-atlas-pick]')) {
